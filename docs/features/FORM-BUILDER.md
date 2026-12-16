@@ -190,8 +190,10 @@ or, for a schema that already carries a plain `enum`, from
 label the same schema differently. With neither, the renderer shows the bare
 code — visibly wrong on purpose, since an empty control would hide the mistake.
 
-Note that the `translations` bundle is **not** wired into either renderer today,
-so it cannot supply option labels.
+Option labels always come from the schema itself, never from the `translations`
+bundle. That bundle carries the English *review* translation of a non-English
+form (see [Reviewing a form in another language](#reviewing-a-form-in-another-language)),
+which neither renderer reads on its own.
 
 ### Conditional rows in a table
 
@@ -273,6 +275,36 @@ on the server either way — an outcome Label is display, never the record.
 Conversion emits these automatically when a mock-up computes a result banner in
 JavaScript; see
 [Computed result text](PDF-TO-FORM.md#computed-result-text-a-banner-the-script-writes).
+
+## Reviewing a form in another language
+
+A form keeps the language it was written in: a Greek assessment converts to Greek
+titles, options and headings, and that is what clinicians fill. For reviewers who
+cannot read the source, every non-English form also gets an **English review
+translation** ([ADR-007](../ADR/007-review-translation.md)):
+
+- It is generated automatically right after conversion (a *Translating to English*
+  stage), and on demand from the preview.
+- In the preview, a toggle switches the form between **the original** and
+  **English**. The English view is labelled as a review aid; entries made in test
+  mode carry over, because only labels change — never the stored codes.
+- The **Dictionary** tab shows the English under every field, option and section
+  label, so a terminology binding can be judged against what the field asks.
+- The **Translation** tab lists every string beside its English, flags strings
+  that are untranslated or whose original changed since (a refine), translates
+  just those with one click, and lets the reviewer correct any string by hand.
+
+The translation is display text in the version's `translations` bundle, keyed by
+the JSON pointer of the string (`data:/properties/pulse/title`,
+`ui:/elements/0/label`) and stored with the source text it was made from, so a
+changed original is detected and shown in the original until re-translated.
+`localizeDefinition` in `@openmedform/form-core` applies it, which is why it can
+never alter codes, rules, scoring or saved data. Like any designer edit, writing
+it to a published version forks a new draft.
+
+A refine leaves the translation out of its prompt and re-translates only the
+strings it changed; if that step fails the refine still lands, and the changed
+strings show in the original until "Translate" is pressed.
 
 ## Removing Forms
 

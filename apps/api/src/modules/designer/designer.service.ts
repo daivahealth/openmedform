@@ -4,6 +4,14 @@ import { PrismaService } from '../../database/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
 import { ProviderRegistry } from '../ai-builder/providers/provider-registry';
 import { AiUsageService } from '../ai-builder/ai-usage.service';
+import { ReviewTranslationService, type ReviewTranslationResult } from '../ai-builder/review-translation.service';
+import {
+  carryReviewTranslations,
+  collectTranslatableStrings,
+  isReviewTranslationKey,
+  mergeReviewTranslations,
+  withoutReviewTranslations,
+} from '../ai-builder/review-translation';
 import type { ImageContent } from '../ai-builder/providers/llm-provider.interface';
 import { JsonFormsAssemblerService, type AssembledJsonForms } from '../form-conversion/jsonforms-assembler.service';
 import { assertConversionOutputComplete } from '../../common/utils/llm-output';
@@ -50,6 +58,7 @@ export class DesignerService {
     private readonly providerRegistry: ProviderRegistry,
     private readonly aiUsage: AiUsageService,
     private readonly assembler: JsonFormsAssemblerService,
+    private readonly reviewTranslation?: ReviewTranslationService,
   ) {}
 
   async refine(
@@ -102,11 +111,18 @@ export class DesignerService {
       );
     }
 
+    // The review translation (ADR-007) is kept OUT of the refine document: it
+    // can be thousands of entries the model has no business rewriting, and
+    // every one would be paid for in tokens. It is carried over below and
+    // only the strings the refine changed are re-translated.
+    const previousTranslations = latest.translations
+      ? ReviewTranslationService.normalizeBundle(latest.translations)
+      : undefined;
     const current = {
       dataSchema: latest.dataSchema ?? {},
       uiSchema: latest.uiSchema ?? {},
       printSchema: latest.printSchema ?? {},
-      translations: latest.translations ?? {},
+      translations: withoutReviewTranslations(previousTranslations) ?? {},
       conversionMetadata: latest.conversionMetadata ?? {},
     };
 
@@ -153,6 +169,15 @@ export class DesignerService {
 
     progress('Parsing and validating the refined definition...');
     const assembled = await this.assembleRefinement(raw, current, progress, generateOnce);
+    const reviewSync = await this.resyncReviewTranslation(
+      tenantId,
+      formId,
+      userId,
+      assembled,
+      previousTranslations,
+      progress,
+    );
+    assembled.translations = reviewSync.bundle as unknown as AssembledJsonForms['translations'];
 
     // NOTE: no `engine` field. It was dropped from FormVersion with the Form.io
     // removal (ADR-004) — JSON Forms is the only engine — and passing it here
@@ -197,7 +222,12 @@ export class DesignerService {
       action: 'form.designer.refine',
       resourceType: 'form_version',
       resourceId: savedVersion.id,
-      details: { formId: form.id, version: savedVersion.version, forkedNewDraft: !!latest.publishedAt },
+      details: {
+        formId: form.id,
+        version: savedVersion.version,
+        forkedNewDraft: !!latest.publishedAt,
+        ...(reviewSync.result ? { reviewTranslation: this.translationAuditDetails(reviewSync.result) } : {}),
+      },
     });
 
     await this.recordMessage(tenantId, formId, {
@@ -505,7 +535,217 @@ export class DesignerService {
    * an in-place draft edit but NOT a fork: a published form keeps serving its
    * published version until the fork is itself published.
    */
-  private async saveUiSchema(
+  /**
+   * Generate (or top up) the review translation of the latest version — the
+   * designer's "Translate to English" button (ADR-007). Only missing and stale
+   * strings are sent unless `force`. Writes go through the same immutability
+   * rule as every designer edit: a published version forks a new draft.
+   */
+  async generateTranslation(
+    tenantId: string,
+    formId: string,
+    input: { targetLanguage?: string; force?: boolean; providerName?: string },
+    ipAddress?: string | null,
+    userId?: string,
+  ) {
+    if (!this.reviewTranslation) throw new BadRequestException('Translation is not available');
+    const form = await this.prisma.form.findFirst({
+      where: { id: formId, tenantId },
+      include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
+    });
+    if (!form) throw new NotFoundException(`Form ${formId} not found`);
+    const latest = form.versions[0];
+    if (!latest?.dataSchema || !latest.uiSchema) {
+      throw new BadRequestException('Form has no definition to translate');
+    }
+
+    const result = await this.reviewTranslation.translate({
+      tenantId,
+      userId,
+      formId,
+      providerName: input.providerName,
+      operation: 'designer.translate',
+      definition: { dataSchema: latest.dataSchema, uiSchema: latest.uiSchema },
+      bundle: latest.translations,
+      targetLanguage: input.targetLanguage,
+      force: input.force,
+    });
+
+    if (result.skipped) {
+      return {
+        version: latest.version,
+        translations: result.bundle,
+        sourceLanguage: result.sourceLanguage,
+        translated: 0,
+        skipped: result.skipped,
+      };
+    }
+
+    const savedVersion = await this.saveVersionFields(form.id, latest, {
+      translations: result.bundle as unknown as Prisma.InputJsonValue,
+    });
+
+    await this.audit.record({
+      tenantId,
+      userId,
+      ipAddress,
+      action: 'form.translation.generate',
+      resourceType: 'form_version',
+      resourceId: savedVersion.id,
+      details: {
+        formId: form.id,
+        force: input.force === true,
+        forkedNewDraft: !!latest.publishedAt,
+        ...this.translationAuditDetails(result),
+      },
+    });
+
+    return {
+      version: savedVersion.version,
+      translations: result.bundle,
+      sourceLanguage: result.sourceLanguage,
+      translated: result.translated,
+    };
+  }
+
+  /**
+   * A reviewer's correction of one translated string. `text: null` removes the
+   * translation (the string then shows in the source language). The key must
+   * name a string the form has now — a translation is never stored for text
+   * that does not exist.
+   */
+  async updateTranslation(
+    tenantId: string,
+    formId: string,
+    input: { key: string; text: string | null; targetLanguage?: string },
+    ipAddress?: string | null,
+    userId?: string,
+  ) {
+    const form = await this.prisma.form.findFirst({
+      where: { id: formId, tenantId },
+      include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
+    });
+    if (!form) throw new NotFoundException(`Form ${formId} not found`);
+    const latest = form.versions[0];
+    if (!latest?.dataSchema || !latest.uiSchema) {
+      throw new BadRequestException('Form has no definition to translate');
+    }
+    const definition = { dataSchema: latest.dataSchema, uiSchema: latest.uiSchema };
+    const item = collectTranslatableStrings(definition).find((s) => s.key === input.key);
+    if (!item) throw new BadRequestException(`"${input.key}" is not a translatable string of this form`);
+
+    const target = input.targetLanguage ?? 'en';
+    const bundle = ReviewTranslationService.normalizeBundle(latest.translations);
+    const source = ReviewTranslationService.inferSourceLanguage(definition, bundle, target) ?? bundle.defaultLanguage;
+    if (source === target) {
+      throw new BadRequestException('The form is already in this language');
+    }
+
+    let next;
+    if (input.text === null) {
+      next = mergeReviewTranslations(definition, { ...bundle, defaultLanguage: source }, source, target, {});
+      const entry = next.entries[input.key];
+      if (entry) {
+        delete entry[target];
+        if (Object.keys(entry).every((lang) => lang === source)) delete next.entries[input.key];
+      }
+    } else {
+      next = mergeReviewTranslations(definition, { ...bundle, defaultLanguage: source }, source, target, {
+        [input.key]: input.text,
+      });
+    }
+
+    const savedVersion = await this.saveVersionFields(form.id, latest, {
+      translations: next as unknown as Prisma.InputJsonValue,
+    });
+
+    await this.audit.record({
+      tenantId,
+      userId,
+      ipAddress,
+      action: 'form.translation.update',
+      resourceType: 'form_version',
+      resourceId: savedVersion.id,
+      details: {
+        formId: form.id,
+        key: input.key,
+        language: target,
+        cleared: input.text === null,
+        forkedNewDraft: !!latest.publishedAt,
+      },
+    });
+
+    return { version: savedVersion.version, translations: next };
+  }
+
+  /**
+   * After a refine, carry the review translation over and re-translate just
+   * the strings the refine added or changed. Best-effort: a translation
+   * failure must never lose the refine the user asked for — the stale strings
+   * simply show in the source language until "Update translation" is pressed.
+   */
+  private async resyncReviewTranslation(
+    tenantId: string,
+    formId: string,
+    userId: string | undefined,
+    assembled: AssembledJsonForms,
+    previous: ReturnType<typeof ReviewTranslationService.normalizeBundle> | undefined,
+    progress: ProgressCallback,
+  ): Promise<{ bundle: unknown; result?: ReviewTranslationResult }> {
+    const hadReview = !!previous && Object.keys(previous.entries).some(isReviewTranslationKey);
+    if (!hadReview) return { bundle: assembled.translations };
+
+    const carried = carryReviewTranslations(
+      ReviewTranslationService.normalizeBundle(assembled.translations),
+      previous,
+    );
+    if (!this.reviewTranslation) return { bundle: carried };
+    try {
+      const result = await this.reviewTranslation.translate({
+        tenantId,
+        userId,
+        formId,
+        operation: 'designer.translate',
+        definition: { dataSchema: assembled.dataSchema, uiSchema: assembled.uiSchema },
+        bundle: carried,
+      });
+      if (!result.skipped) progress(`Updated the English translation of ${result.translated} changed string(s)`);
+      return { bundle: result.bundle, ...(result.skipped ? {} : { result }) };
+    } catch (err) {
+      this.logger.warn(
+        `Review translation re-sync failed for form ${formId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return { bundle: carried };
+    }
+  }
+
+  /** Provider, model and token usage of a translation run, for the audit log. */
+  private translationAuditDetails(result: ReviewTranslationResult) {
+    return {
+      sourceLanguage: result.sourceLanguage,
+      targetLanguage: result.targetLanguage,
+      requested: result.requested,
+      translated: result.translated,
+      provider: result.provider ?? null,
+      model: result.model ?? null,
+      inputTokens: result.inputTokens,
+      outputTokens: result.outputTokens,
+    };
+  }
+
+  private saveUiSchema(
+    formId: string,
+    latest: Parameters<DesignerService['saveVersionFields']>[1],
+    uiSchema: Record<string, unknown>,
+  ) {
+    return this.saveVersionFields(formId, latest, { uiSchema: uiSchema as unknown as Prisma.InputJsonValue });
+  }
+
+  /**
+   * Write some fields of the latest version: in place on a draft, or as a new
+   * forked draft when the latest is published (immutability).
+   */
+  private async saveVersionFields(
     formId: string,
     latest: {
       id: string;
@@ -516,16 +756,17 @@ export class DesignerService {
       translations: unknown;
       conversionMetadata: unknown;
       scoringRules: unknown;
+      uiSchema?: unknown;
     },
-    uiSchema: Record<string, unknown>,
+    versionData: { uiSchema?: Prisma.InputJsonValue; translations?: Prisma.InputJsonValue },
   ) {
-    const versionData = { uiSchema: uiSchema as unknown as Prisma.InputJsonValue };
     const savedVersion = latest.publishedAt
       ? await this.prisma.formVersion.create({
           data: {
             formId,
             version: latest.version + 1,
             dataSchema: latest.dataSchema as Prisma.InputJsonValue,
+            uiSchema: latest.uiSchema as Prisma.InputJsonValue,
             printSchema: latest.printSchema as Prisma.InputJsonValue,
             translations: latest.translations as Prisma.InputJsonValue,
             conversionMetadata: latest.conversionMetadata as Prisma.InputJsonValue,

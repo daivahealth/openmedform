@@ -12,7 +12,7 @@
  * - binding     — read/write response values by data path or UI scope
  * - rules       — conditional SHOW/HIDE/ENABLE/DISABLE evaluation
  * - style       — accent-colour maths shared by both renderers and print
- * - i18n        — translation-bundle resolution
+ * - i18n        — translation-bundle resolution; review translation (ADR-007)
  * - registry    — control-registry contract shared by both renderers
  * - serialization — empty-draft / prune / submit-payload helpers
  * - record-table  — summary-cell derivation shared by both renderers
@@ -28,6 +28,7 @@ export * from './binding/data-path';
 export * from './rules/evaluate-rule';
 export * from './style/accent';
 export * from './i18n/translate';
+export * from './i18n/review-translation';
 export * from './registry/control-registry';
 export * from './serialization/response';
 export * from './scoring/score';

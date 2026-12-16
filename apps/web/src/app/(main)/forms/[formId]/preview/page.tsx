@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { useForm, usePublishForm } from '@/hooks/use-forms';
 import { JsonFormsRendererWrapper } from '@/components/forms/jsonforms-renderer-wrapper';
@@ -8,11 +8,20 @@ import { AssetsDialog } from '@/components/forms/assets-dialog';
 import { RefineChatPanel } from '@/components/forms/refine-chat-panel';
 import { RendererErrorBoundary } from '@/components/forms/renderer-error-boundary';
 import { ClinicalDictionaryPanel } from '@/components/forms/clinical-dictionary-panel';
+import { TranslationPanel } from '@/components/forms/translation-panel';
+import {
+  languageLabel,
+  localizeVersion,
+  nativeLanguageLabel,
+  useGenerateTranslation,
+  useReviewTranslationView,
+} from '@/hooks/use-review-translation';
+import { collectTranslatableStrings } from '@openmedform/form-core';
 import { PrintPreviewButton } from '@/components/forms/print-preview-button';
 import { FormStatusBadge } from '@/components/forms/form-status-badge';
 import { Button } from '@/components/ui/button';
 import { useSidebarStore } from '@/lib/stores/sidebar-store';
-import { ArrowLeft, CheckCircle2, Eraser, FlaskConical, Images, Loader2, PanelRightClose, Send, Sparkles } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Eraser, FlaskConical, Images, Languages, Loader2, PanelRightClose, Send, Sparkles } from 'lucide-react';
 
 export default function FormPreviewPage() {
   const params = useParams();
@@ -22,11 +31,34 @@ export default function FormPreviewPage() {
   // beside the preview rather than over it, so it costs nothing to show.
   const [refineOpen, setRefineOpen] = useState(true);
   /** Which tool the side panel shows: the refine chat or the clinical dictionary. */
-  const [panelTab, setPanelTab] = useState<'chat' | 'dictionary'>('chat');
+  const [panelTab, setPanelTab] = useState<'chat' | 'dictionary' | 'translation'>('chat');
+  /**
+   * Which language the preview shows. 'source' is the form as authored (and
+   * as clinicians will fill it); 'en' applies the review translation so a
+   * reviewer who cannot read the source can check it (ADR-007).
+   */
+  const [viewLanguage, setViewLanguage] = useState<'source' | 'en'>('source');
   const [assetsOpen, setAssetsOpen] = useState(false);
 
   const { data: form, isLoading } = useForm(formId);
   const publish = usePublishForm(formId);
+  const translate = useGenerateTranslation(formId);
+
+  // The designer works on the LATEST version (see below); the review
+  // translation is read from and written to that same version.
+  const latestVersion = (form?.versions?.[0] ?? form?.currentVersion) as
+    | { dataSchema?: unknown; uiSchema?: unknown; translations?: unknown }
+    | undefined;
+  const review = useReviewTranslationView(latestVersion);
+  const translatable = useMemo(
+    () => collectTranslatableStrings({ dataSchema: latestVersion?.dataSchema, uiSchema: latestVersion?.uiSchema }),
+    [latestVersion?.dataSchema, latestVersion?.uiSchema],
+  );
+  const showEnglish = review.applies && viewLanguage === 'en';
+  const renderedVersion = useMemo(
+    () => (latestVersion && showEnglish ? localizeVersion(latestVersion, review.sourceLanguage) : latestVersion),
+    [latestVersion, showEnglish, review.sourceLanguage],
+  );
 
   /**
    * Test-mode entries. They live only in this component — the preview never
@@ -173,6 +205,37 @@ export default function FormPreviewPage() {
               <FlaskConical className="h-3.5 w-3.5 shrink-0" />
               Test mode — try the form here; nothing you enter is saved.
             </p>
+            <div className="flex shrink-0 items-center gap-2">
+            {review.applies && (
+              <div
+                className="flex items-center gap-0.5 rounded-md border bg-background p-0.5 text-xs"
+                role="group"
+                aria-label="Preview language"
+              >
+                <Languages className="mx-1 h-3.5 w-3.5 text-muted-foreground" />
+                {(
+                  [
+                    { value: 'source', label: `${nativeLanguageLabel(review.sourceLanguage)} (original)` },
+                    { value: 'en', label: 'English' },
+                  ] as const
+                ).map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    aria-pressed={viewLanguage === option.value}
+                    onClick={() => setViewLanguage(option.value)}
+                    className={
+                      'rounded px-2 py-0.5 transition-colors ' +
+                      (viewLanguage === option.value
+                        ? 'bg-primary text-primary-foreground'
+                        : 'text-muted-foreground hover:text-foreground')
+                    }
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            )}
             <Button
               variant="ghost"
               size="sm"
@@ -183,7 +246,40 @@ export default function FormPreviewPage() {
               <Eraser className="mr-1.5 h-3.5 w-3.5" />
               Clear test data
             </Button>
+            </div>
           </div>
+          {showEnglish && (
+            <div className="flex items-center justify-between gap-3 border-b bg-sky-50 px-4 py-1.5 text-xs text-sky-900">
+              <span>
+                English review translation of the {languageLabel(review.sourceLanguage)} form — for checking only.
+                Clinicians fill the original.
+                {review.status.missing.length + review.status.stale.length > 0 &&
+                  ` ${review.status.missing.length + review.status.stale.length} of ${review.status.total} strings are not translated yet and show in ${languageLabel(review.sourceLanguage)}.`}
+              </span>
+              {review.status.missing.length + review.status.stale.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-6 shrink-0 bg-background text-xs"
+                  disabled={translate.isPending}
+                  onClick={() => translate.mutate({})}
+                >
+                  {translate.isPending ? (
+                    <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                  ) : (
+                    <Languages className="mr-1 h-3 w-3" />
+                  )}
+                  {review.status.translated === 0 ? 'Translate to English' : 'Translate the rest'}
+                </Button>
+              )}
+            </div>
+          )}
+          {showEnglish && translate.isError && (
+            <p className="border-b bg-red-50 px-4 py-1.5 text-xs text-red-900">
+              {(translate.error as { response?: { data?: { message?: string } } })?.response?.data?.message ??
+                'Translation failed. Nothing was changed.'}
+            </p>
+          )}
           <div className="p-6">
           {hasContent ? (
             <RendererErrorBoundary surface="form preview">
@@ -191,8 +287,15 @@ export default function FormPreviewPage() {
               /* A refine rewrites the definition under the tester's feet, so the
                  form's updatedAt is part of the key: the try-out restarts clean
                  against the new version instead of carrying half-stale entries. */
-              key={`${testRun}-${(form as { updatedAt?: string }).updatedAt ?? ''}`}
+              key={`${testRun}-${(form as { updatedAt?: string }).updatedAt ?? ''}-${showEnglish ? 'en' : 'src'}`}
               form={form as never}
+              /* The latest version — the one refine, the dictionary and the
+                 translation edit — so what is previewed is what is being
+                 worked on, including an unpublished draft. */
+              version={renderedVersion as never}
+              /* Switching language remounts the renderer; the entries carry
+                 over because only labels change, never the stored codes. */
+              data={testData}
               onChange={setTestData}
             />
             </RendererErrorBoundary>
@@ -212,6 +315,7 @@ export default function FormPreviewPage() {
                 [
                   { value: 'chat', label: 'Refine with AI' },
                   { value: 'dictionary', label: 'Dictionary' },
+                  ...(review.applies ? [{ value: 'translation', label: 'Translation' } as const] : []),
                 ] as const
               ).map((tab) => (
                 <button
@@ -232,12 +336,17 @@ export default function FormPreviewPage() {
             <div className="min-h-0 flex-1">
               {panelTab === 'chat' ? (
                 <RefineChatPanel formId={formId} onApplied={() => setSavedNote('All changes saved')} />
+              ) : panelTab === 'translation' && review.applies ? (
+                <div className="flex h-full min-h-0 flex-col rounded-lg border bg-background">
+                  <TranslationPanel formId={formId} items={translatable} view={review} />
+                </div>
               ) : (
                 <div className="flex h-full min-h-0 flex-col rounded-lg border bg-background">
                   <ClinicalDictionaryPanel
                     formId={formId}
                     dataSchema={(version as { dataSchema?: unknown } | undefined)?.dataSchema}
                     uiSchema={(version as { uiSchema?: unknown } | undefined)?.uiSchema}
+                    review={review.applies ? review : undefined}
                   />
                 </div>
               )}
