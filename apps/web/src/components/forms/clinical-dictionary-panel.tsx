@@ -73,13 +73,26 @@ interface CodingTarget {
 interface LoincSearchCandidate {
   code: string;
   display: string;
+  /** Standard dictionary (org / global) first, then the full reference source (ADR-008). */
+  origin?: 'tenant' | 'global' | 'reference';
 }
+
+/** Badge for a search hit's source — steers reviewers to the standard code. */
+const ORIGIN_BADGE: Record<NonNullable<LoincSearchCandidate['origin']>, { label: string; className: string } | null> = {
+  global: { label: 'Standard', className: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' },
+  tenant: { label: 'Org', className: 'bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300' },
+  reference: null,
+};
 
 interface SystemAvailability {
   system: 'loinc' | 'icd10' | 'snomed';
   available: boolean;
   reason?: string;
   loaded?: number;
+  /** Standard-dictionary entries visible to this org. */
+  dictionary?: number;
+  /** Whether the full source (not just the dictionary) is searchable. */
+  full?: boolean;
 }
 
 /** Which terminology systems this tenant can use — the SNOMED licensing gate. */
@@ -351,6 +364,13 @@ function AddCodeForm({
                     setSearch('');
                   }}
                 >
+                  {c.origin && ORIGIN_BADGE[c.origin] && (
+                    <span
+                      className={`mr-1 rounded px-1 py-px text-[10px] font-medium ${ORIGIN_BADGE[c.origin]!.className}`}
+                    >
+                      {ORIGIN_BADGE[c.origin]!.label}
+                    </span>
+                  )}
                   <span className="font-mono">{c.code}</span> {c.display}
                 </button>
               ))}
@@ -358,6 +378,11 @@ function AddCodeForm({
                 <p className="px-2 py-1 italic text-muted-foreground">No matches.</p>
               )}
             </div>
+          )}
+          {/* Searchable, but only the curated dictionary (e.g. SNOMED without a
+              licensed terminology server) — say so, verbatim from the server. */}
+          {availability?.reason && (
+            <p className="mt-0.5 text-[11px] italic text-muted-foreground">{availability.reason}</p>
           )}
         </div>
       ) : (

@@ -61,11 +61,14 @@ export class CodingSuggestService {
     formId: string,
     options?: { providerName?: string; ipAddress?: string | null; userId?: string },
   ): Promise<{ suggested: number; considered: number; skipped: string }> {
-    if ((await this.terminology.loincCount()) === 0) {
+    const systems = await this.terminology.systemsForTenant(tenantId);
+    const loinc = systems.find((s) => s.system === 'loinc');
+    const snomed = systems.find((s) => s.system === 'snomed');
+    if (!loinc?.available) {
       throw new BadRequestException(
-        'No LOINC codes are loaded on this server. Load the LOINC table first ' +
-          '(see docs/features/CLINICAL-TERMINOLOGY.md) — suggestions only ever ' +
-          'choose among real codes from that table.',
+        'No LOINC codes are available on this server — neither the standard dictionary ' +
+          'nor the LOINC table is loaded (see docs/features/CLINICAL-TERMINOLOGY.md). ' +
+          'Suggestions only ever choose among real codes.',
       );
     }
 
@@ -91,12 +94,16 @@ export class CodingSuggestService {
     // Fields get LOINC candidates; enum ANSWER OPTIONS are qualitative
     // concepts, so they get SNOMED — but only when the tenant's licensing
     // gate is open (#136).
-    const snomedOk = await this.terminology.snomedAvailable(tenantId);
+    // Candidates come dictionary-first (ADR-008), so the same label converges
+    // on the same standard code across forms and tenants.
+    const snomedOk = snomed?.available === true;
+    const snomedFull = snomed?.full === true;
     const uiSchema = structuredClone(latest.uiSchema) as Record<string, unknown>;
     const { targets, uncodedFields } = await this.collectTargets(
+      tenantId,
       uiSchema,
       latest.dataSchema,
-      snomedOk,
+      { snomedOk, snomedFull },
     );
     if (targets.length === 0) {
       // Two opposite situations used to share one message. "Everything is
@@ -167,9 +174,10 @@ export class CodingSuggestService {
    * "nothing matched" in the caller's skip message.
    */
   private async collectTargets(
+    tenantId: string,
     uiSchema: Record<string, unknown>,
     dataSchema: unknown,
-    snomedOk: boolean,
+    { snomedOk, snomedFull }: { snomedOk: boolean; snomedFull: boolean },
   ): Promise<{ targets: SuggestTarget[]; uncodedFields: number }> {
     const targets: SuggestTarget[] = [];
     let uncodedFields = 0;
@@ -195,7 +203,12 @@ export class CodingSuggestService {
         const hasCoding = Array.isArray(omf.coding) && omf.coding.length > 0;
         if (!hasCoding && label) {
           uncodedFields += 1;
-          const candidates = await this.terminology.searchLoinc(label, CANDIDATES_PER_FIELD);
+          const candidates = await this.terminology.searchMerged(
+            tenantId,
+            'loinc',
+            label,
+            CANDIDATES_PER_FIELD,
+          );
           if (candidates.length > 0)
             targets.push({ scope: el.scope, label, system: 'loinc', candidates });
         }
@@ -207,9 +220,12 @@ export class CodingSuggestService {
             const bound = Array.isArray(optionCoding[option.code]) &&
               (optionCoding[option.code] as unknown[]).length > 0;
             if (bound) continue;
-            const candidates = await this.terminology.searchSnomed(
+            const candidates = await this.terminology.searchMerged(
+              tenantId,
+              'snomed',
               option.label,
               CANDIDATES_PER_FIELD,
+              { snomedFull },
             );
             if (candidates.length > 0) {
               targets.push({

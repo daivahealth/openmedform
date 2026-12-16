@@ -1,12 +1,22 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../database/prisma.service';
+import { tokenize } from './search-text';
+import { DictionaryService } from '../dictionary/dictionary.service';
 
 export interface LoincCandidate {
   code: string;
   display: string;
   shortName?: string;
+  /**
+   * Where the candidate came from (ADR-008): the tenant's dictionary, the
+   * global standard dictionary, or the full reference source (local
+   * LOINC/ICD-10 table, SNOMED terminology server). Dictionary first.
+   */
+  origin?: 'tenant' | 'global' | 'reference';
 }
+
+const DICTIONARY_SYSTEM = { loinc: 'LOINC', icd10: 'ICD10', snomed: 'SNOMED' } as const;
 
 export type TerminologySystem = 'loinc' | 'icd10' | 'snomed';
 
@@ -23,6 +33,14 @@ export interface SystemAvailability {
   reason?: string;
   /** Loaded local codes, for the local-table systems. */
   loaded?: number;
+  /** ACTIVE standard-dictionary entries visible to this tenant (ADR-008). */
+  dictionary: number;
+  /**
+   * Whether the FULL source is searchable (local table loaded / SNOMED server
+   * configured and licensed). When false but `dictionary` > 0, search covers
+   * the curated dictionary only.
+   */
+  full: boolean;
 }
 
 /**
@@ -42,6 +60,7 @@ export class TerminologyService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
+    private readonly dictionary: DictionaryService,
   ) {}
 
   async loincCount(): Promise<number> {
@@ -60,48 +79,118 @@ export class TerminologyService {
    * server-side — the UI only reflects it.
    */
   async systemsForTenant(tenantId: string): Promise<SystemAvailability[]> {
-    const [loinc, icd10, tenant] = await Promise.all([
+    const [loinc, icd10, tenant, dict] = await Promise.all([
       this.prisma.loincCode.count(),
       this.prisma.icd10Code.count(),
       this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { settings: true } }),
+      this.dictionary.summary(tenantId),
     ]);
 
     const snomedUrl = this.config.get<string>('SNOMED_FHIR_URL');
     const snomedEnabled =
       ((tenant?.settings ?? {}) as { snomedEnabled?: unknown }).snomedEnabled === true;
+    const dictCount = (s: 'LOINC' | 'ICD10' | 'SNOMED') => dict[s].global + dict[s].tenant;
+    const snomedFull = !!snomedUrl && snomedEnabled;
+    const snomedDict = dictCount('SNOMED');
 
     return [
       {
         system: 'loinc',
-        available: loinc > 0,
+        available: loinc > 0 || dictCount('LOINC') > 0,
         loaded: loinc,
-        ...(loinc === 0 ? { reason: 'No LOINC table loaded (scripts/import-loinc.ts).' } : {}),
+        dictionary: dictCount('LOINC'),
+        full: loinc > 0,
+        ...(loinc === 0 && dictCount('LOINC') === 0
+          ? { reason: 'No LOINC table loaded (scripts/import-loinc.ts).' }
+          : {}),
       },
       {
         system: 'icd10',
-        available: icd10 > 0,
+        available: icd10 > 0 || dictCount('ICD10') > 0,
         loaded: icd10,
-        ...(icd10 === 0 ? { reason: 'No ICD-10 table loaded (scripts/import-icd10.ts).' } : {}),
+        dictionary: dictCount('ICD10'),
+        full: icd10 > 0,
+        ...(icd10 === 0 && dictCount('ICD10') === 0
+          ? { reason: 'No ICD-10 table loaded (scripts/import-icd10.ts).' }
+          : {}),
       },
       {
+        // The curated dictionary's SNOMED rows are Global Patient Set content
+        // (IDs + terms), which SNOMED International permits every
+        // jurisdiction to store and display — so they are searchable by every
+        // tenant. The FULL SNOMED search stays doubly gated (ADR-008).
         system: 'snomed',
-        available: !!snomedUrl && snomedEnabled,
-        ...(!snomedUrl
-          ? { reason: 'No SNOMED terminology server configured (SNOMED_FHIR_URL).' }
-          : !snomedEnabled
-            ? {
-                reason:
-                  'SNOMED CT is not enabled for this organization. It is member-country licensed — the operator enables it per tenant once the license applies.',
-              }
-            : {}),
+        available: snomedFull || snomedDict > 0,
+        dictionary: snomedDict,
+        full: snomedFull,
+        ...(snomedFull
+          ? {}
+          : {
+              reason: !snomedUrl
+                ? snomedDict > 0
+                  ? 'Standard dictionary only — no SNOMED terminology server configured (SNOMED_FHIR_URL) for full search.'
+                  : 'No SNOMED terminology server configured (SNOMED_FHIR_URL).'
+                : snomedDict > 0
+                  ? 'Standard dictionary only — full SNOMED CT search is not enabled for this organization (member-country licensing; the operator enables it per tenant).'
+                  : 'SNOMED CT is not enabled for this organization. It is member-country licensed — the operator enables it per tenant once the license applies.',
+            }),
       },
     ];
   }
 
-  /** True when this tenant may search/suggest SNOMED. */
+  /**
+   * Dictionary-first search (ADR-008): the tenant's and the global standard
+   * dictionary entries rank first, then the full reference source fills the
+   * rest — so a reviewer (and the AI pass) sees the STANDARD code for a
+   * concept before the long tail. Deduplicated by code. For SNOMED the
+   * reference source (terminology server) is used only when this tenant's
+   * full-SNOMED gate is open.
+   */
+  async searchMerged(
+    tenantId: string,
+    system: TerminologySystem,
+    query: string,
+    limit = 8,
+    opts: { snomedFull?: boolean } = {},
+  ): Promise<LoincCandidate[]> {
+    const fromDictionary = await this.dictionary.searchCandidates(
+      tenantId,
+      DICTIONARY_SYSTEM[system],
+      query,
+      limit,
+    );
+    const out: LoincCandidate[] = fromDictionary.map((c) => ({ ...c }));
+    if (out.length >= limit) return out;
+
+    const snomedFull = opts.snomedFull ?? (system === 'snomed' ? await this.snomedFullAvailable(tenantId) : false);
+    const reference =
+      system === 'loinc'
+        ? await this.searchLoinc(query, limit)
+        : system === 'icd10'
+          ? await this.searchIcd10(query, limit)
+          : snomedFull
+            ? await this.searchSnomed(query, limit)
+            : [];
+    const seen = new Set(out.map((c) => c.code));
+    for (const c of reference) {
+      if (out.length >= limit) break;
+      if (seen.has(c.code)) continue;
+      seen.add(c.code);
+      out.push({ ...c, origin: 'reference' });
+    }
+    return out;
+  }
+
+  /** True when this tenant may search/suggest SNOMED (dictionary or full). */
   async snomedAvailable(tenantId: string): Promise<boolean> {
     const systems = await this.systemsForTenant(tenantId);
     return systems.find((s) => s.system === 'snomed')?.available === true;
+  }
+
+  /** True when the FULL SNOMED source (licensed tx server) is open for this tenant. */
+  async snomedFullAvailable(tenantId: string): Promise<boolean> {
+    const systems = await this.systemsForTenant(tenantId);
+    return systems.find((s) => s.system === 'snomed')?.full === true;
   }
 
   /** Top ICD-10 candidates — same token search shape as LOINC. */
@@ -226,26 +315,6 @@ export class TerminologyService {
         ...(row.shortName ? { shortName: row.shortName } : {}),
       }));
   }
-}
-
-/** Lowercased word tokens, stopwords and unit noise dropped. */
-const STOPWORDS = new Set([
-  'the', 'of', 'in', 'on', 'a', 'an', 'and', 'or', 'for', 'to', 'by', 'with',
-  'please', 'specify', 'other', 'others', 'value', 'level', 'score',
-]);
-
-function tokenize(text: string): string[] {
-  return (
-    text
-      // Split camelCase first, so a schema property key that arrives instead
-      // of a human title ("heartRate") still searches as "heart rate" (#156).
-      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-      .toLowerCase()
-      .replace(/[^a-z0-9%/]+/g, ' ')
-      .split(/\s+/)
-      .filter((t) => t.length >= 2 && !STOPWORDS.has(t))
-      .slice(0, 8)
-  );
 }
 
 /**

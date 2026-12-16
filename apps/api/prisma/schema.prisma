@@ -72,6 +72,7 @@ model Tenant {
   users       User[]
   forms       Form[]
   submissions Submission[]
+  dictionaryEntries DictionaryEntry[]
 
   @@map("tenant")
 }
@@ -382,6 +383,69 @@ model Icd10Code {
   billable  Boolean @default(false)
 
   @@map("icd10_code")
+}
+
+// ─── Data Dictionary ─────────────────────────────────────────────────────────
+
+enum DictionarySystem {
+  LOINC
+  SNOMED
+  ICD10
+  /// A customer's own code system, identified by system_uri. Tenant-only.
+  LOCAL
+
+  @@map("dictionary_system_enum")
+}
+
+enum DictionaryStatus {
+  ACTIVE
+  /// Hidden from search and suggestions; kept because forms may still bind it.
+  RETIRED
+
+  @@map("dictionary_status_enum")
+}
+
+/// The standard data dictionary (ADR-008): the curated set of codes forms
+/// SHOULD bind to, so the same field gets the same code in every form and for
+/// every customer. Two layers in one table:
+///
+/// - tenant_id NULL — the GLOBAL dictionary: curated LOINC + SNOMED CT (Global
+///   Patient Set content) seeded by data migration, read by every tenant,
+///   managed by SUPER_ADMIN only.
+/// - tenant_id set — that tenant's extension: its own codes (incl. LOCAL code
+///   systems) or extra synonyms on a global code. Never visible to other
+///   tenants.
+///
+/// Search and the AI suggestion pass rank tenant → global → full reference
+/// tables (loinc_code / icd10_code / SNOMED tx server). Entries are retired,
+/// never deleted. Uniqueness is (tenant_id, system, system_uri, code) with
+/// NULLS NOT DISTINCT — see the migration.
+model DictionaryEntry {
+  id        String           @id @default(uuid()) @db.Uuid
+  tenantId  String?          @map("tenant_id") @db.Uuid
+  system    DictionarySystem
+  /// Only for LOCAL — the customer's code system URI.
+  systemUri String?          @map("system_uri") @db.VarChar(255)
+  code      String           @db.VarChar(100)
+  display   String           @db.VarChar(500)
+  /// Space-separated search aids (abbreviations, local terms). Never displayed.
+  synonyms  String?          @db.Text
+  /// LOINC: vital-signs / laboratory / assessment …; SNOMED: the FSN semantic tag.
+  category  String?          @db.VarChar(100)
+  status    DictionaryStatus @default(ACTIVE)
+  notes     String?          @db.Text
+  /// Log-style scalar user ids, same as audit_log — seeded rows have none.
+  createdBy String?          @map("created_by") @db.Uuid
+  updatedBy String?          @map("updated_by") @db.Uuid
+  createdAt DateTime         @default(now()) @map("created_at") @db.Timestamp(6)
+  updatedAt DateTime         @updatedAt @map("updated_at") @db.Timestamp(6)
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, system, systemUri, code])
+  @@index([system, status])
+  @@index([system, code])
+  @@map("dictionary_entry")
 }
 
 // ─── Form AI Message ─────────────────────────────────────────────────────────
