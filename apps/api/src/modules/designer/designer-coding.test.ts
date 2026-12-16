@@ -30,7 +30,7 @@ const uiSchema = () => ({
   },
 });
 
-function harness(options?: { formExists?: boolean; publishedAt?: Date | null }) {
+function harness(options?: { formExists?: boolean; publishedAt?: Date | null; dictionary?: unknown }) {
   const version = {
     id: 'v1',
     version: 3,
@@ -72,6 +72,8 @@ function harness(options?: { formExists?: boolean; publishedAt?: Date | null }) 
     {} as never,
     {} as never,
     {} as never,
+    undefined,
+    options?.dictionary as never,
   );
   return { svc, prisma, versionWrites, audits, version };
 }
@@ -169,5 +171,75 @@ describe('updateCoding', () => {
     await expect(
       foreign.updateCoding(TENANT, FORM_ID, { scope: '#/properties/spo2', coding: [] }, null, USER),
     ).rejects.toBeInstanceOf(NotFoundException);
+  });
+});
+
+describe('DesignerService.updateCodingBatch', () => {
+  const SNOMED_YES = { system: 'http://snomed.info/sct', code: '373066001', display: 'Yes', source: 'human' as const, verified: true };
+
+  it('writes every item in ONE version save and ONE audit row', async () => {
+    const { svc, prisma, audits } = harness();
+    await svc.updateCodingBatch(
+      TENANT,
+      FORM_ID,
+      [
+        { scope: '#/properties/spo2', coding: [LOINC] },
+        { scope: '#/properties/avpu', optionCode: 'ALERT', coding: [{ ...LOINC, verified: true }] },
+      ],
+      '127.0.0.1',
+      USER,
+      'FORM_DESIGNER',
+    );
+    expect(prisma.formVersion.update).toHaveBeenCalledTimes(1);
+    expect(audits).toHaveLength(1);
+    expect((audits[0].details as { items: unknown[] }).items).toHaveLength(2);
+  });
+
+  it('rejects the whole batch when one scope is unknown — nothing written', async () => {
+    const { svc, versionWrites } = harness();
+    await expect(
+      svc.updateCodingBatch(TENANT, FORM_ID, [
+        { scope: '#/properties/spo2', coding: [LOINC] },
+        { scope: '#/properties/nope', coding: [LOINC] },
+      ]),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(versionWrites).toHaveLength(0);
+  });
+
+  it('teaches the org dictionary only NEWLY verified bindings, and only for dictionary editors', async () => {
+    const dictionary = { learnFromBindings: vi.fn().mockResolvedValue(1) };
+    const { svc } = harness({ dictionary });
+    const result = await svc.updateCodingBatch(
+      TENANT,
+      FORM_ID,
+      [
+        { scope: '#/properties/spo2', coding: [LOINC] },
+        // ALERT was bound unverified before; approving it is newly verified.
+        { scope: '#/properties/avpu', optionCode: 'ALERT', coding: [{ ...LOINC, verified: true }] },
+        { scope: '#/properties/avpu', optionCode: 'VOICE', coding: [{ ...SNOMED_YES, verified: false }] },
+      ],
+      null,
+      USER,
+      'FORM_DESIGNER',
+    );
+    expect(result.learned).toBe(1);
+    const items = dictionary.learnFromBindings.mock.calls[0][2] as Array<{ code: string; labels: string[] }>;
+    // spo2 is learned under its label; the ALERT option has no label in this
+    // bare dataSchema, and the unverified VOICE binding is never learned.
+    expect(items).toEqual([expect.objectContaining({ code: '59408-5', labels: ['spo2'] })]);
+
+    dictionary.learnFromBindings.mockClear();
+    await svc.updateCodingBatch(TENANT, FORM_ID, [{ scope: '#/properties/spo2', coding: [LOINC] }], null, USER, 'VIEWER');
+    expect(dictionary.learnFromBindings).not.toHaveBeenCalled();
+  });
+
+  it('never fails the binding when learning throws', async () => {
+    const dictionary = { learnFromBindings: vi.fn().mockRejectedValue(new Error('db down')) };
+    const { svc, versionWrites } = harness({ dictionary });
+    const result = await svc.updateCodingBatch(
+      TENANT, FORM_ID, [{ scope: '#/properties/spo2', coding: [LOINC] }], null, USER, 'TENANT_ADMIN',
+    );
+    expect(versionWrites).toHaveLength(1);
+    expect(result).not.toHaveProperty('learned');
   });
 });

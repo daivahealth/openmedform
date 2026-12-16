@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../database/prisma.service';
 import { tokenize } from './search-text';
-import { DictionaryService } from '../dictionary/dictionary.service';
+import { DictionaryService, matchQuality, type MatchQuality } from '../dictionary/dictionary.service';
 
 export interface LoincCandidate {
   code: string;
@@ -14,6 +14,8 @@ export interface LoincCandidate {
    * LOINC/ICD-10 table, SNOMED terminology server). Dictionary first.
    */
   origin?: 'tenant' | 'global' | 'reference';
+  /** How well it matches the query (see DictionaryService's MatchQuality). */
+  match?: MatchQuality;
 }
 
 const DICTIONARY_SYSTEM = { loinc: 'LOINC', icd10: 'ICD10', snomed: 'SNOMED' } as const;
@@ -172,11 +174,16 @@ export class TerminologyService {
             ? await this.searchSnomed(query, limit)
             : [];
     const seen = new Set(out.map((c) => c.code));
+    const tokens = tokenize(query);
     for (const c of reference) {
       if (out.length >= limit) break;
       if (seen.has(c.code)) continue;
       seen.add(c.code);
-      out.push({ ...c, origin: 'reference' });
+      out.push({
+        ...c,
+        origin: 'reference',
+        match: matchQuality({ code: c.code, display: c.display, synonyms: c.shortName ?? null }, tokens, query),
+      });
     }
     return out;
   }

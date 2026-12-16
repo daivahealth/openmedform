@@ -188,7 +188,7 @@ marks a tenant's own entry, which no other tenant can see. Entries are retired, 
 | system_uri | VARCHAR(255) | LOCAL only — the customer's code system URI |
 | code | VARCHAR(100) | shape-validated per system |
 | display | VARCHAR(500) | global display wins for a tenant row on a global code |
-| synonyms | TEXT | search aids, never displayed |
+| synonyms | TEXT | search aids; labels learned from verified form bindings are prepended as `; `-separated phrases (tenant rows only) |
 | category | VARCHAR(100) | LOINC grouping or SNOMED semantic tag |
 | status | dictionary_status_enum | ACTIVE \| RETIRED |
 | notes | TEXT | |

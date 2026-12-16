@@ -88,22 +88,37 @@ export class TerminologyController {
   }
 
   /**
+   * Inline suggestions for the Dictionary panel: for every uncoded field and
+   * answer option of the latest version, the exact/strong matches from the
+   * standard dictionary (no AI, read-only). The panel shows them as one-click
+   * chips under "Not mapped".
+   */
+  @Get('forms/:id/coding/candidates')
+  candidates(@CurrentUser() user: RequestUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.suggest.candidatesForForm(user.tenantId, id);
+  }
+
+  /**
    * The dictionary's "Suggest codes" button: run the retrieve-then-select pass
-   * over every uncoded field of the form's draft. AI-tier throttled — it is
-   * one LLM call.
+   * over every uncoded field of the form's draft — or, with `scope`, over one
+   * field and its answer options. AI-tier throttled.
    */
   @Throttle(AI_THROTTLE)
   @Post('forms/:id/coding/suggest')
   suggestForForm(
     @CurrentUser() user: RequestUser,
     @Param('id', ParseUUIDPipe) id: string,
-    @Body() body: { provider?: string } | undefined,
+    @Body() body: { provider?: string; scope?: string } | undefined,
     @Ip() ip: string,
   ) {
+    if (body?.scope !== undefined && (typeof body.scope !== 'string' || !body.scope.startsWith('#/') || body.scope.length > 500)) {
+      throw new BadRequestException('scope must be a control scope such as #/properties/heartRate');
+    }
     return this.suggest.suggestForForm(user.tenantId, id, {
       providerName: body?.provider,
       ipAddress: ip,
       userId: user.userId,
+      ...(body?.scope ? { scope: body.scope } : {}),
     });
   }
 }

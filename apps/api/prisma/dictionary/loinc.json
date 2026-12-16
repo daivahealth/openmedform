@@ -9612,6 +9612,15 @@
     "synonyms": "DOB birth date"
   },
   {
+    "code": "30525-0",
+    "display": "Age",
+    "shortName": "Age",
+    "component": "Age",
+    "class": "MISC",
+    "category": "clinical",
+    "synonyms": "patient age years old"
+  },
+  {
     "code": "21299-3",
     "display": "Gestational age method",
     "shortName": "GA method",

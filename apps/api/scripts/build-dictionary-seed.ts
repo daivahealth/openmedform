@@ -7,6 +7,11 @@
  *   cd apps/api && npx tsx scripts/build-dictionary-seed.ts loinc <migration-dir-name>
  *   cd apps/api && npx tsx scripts/build-dictionary-seed.ts snomed <migration-dir-name>
  *
+ * To add codes later, add them to the JSON and generate a migration holding
+ * only the new ones (the whole file is still validated):
+ *
+ *   cd apps/api && npx tsx scripts/build-dictionary-seed.ts loinc <migration-dir-name> --only 30525-0,8302-2
+ *
  * Inserts are idempotent (ON CONFLICT DO NOTHING against the NULLS NOT
  * DISTINCT unique index), so a super admin's later edit to a global row is
  * never overwritten by a re-run, and adding codes later means a NEW
@@ -69,11 +74,12 @@ function sql(value: string | null | undefined): string {
 }
 
 function main() {
-  const [kind, migrationName] = process.argv.slice(2);
-  if ((kind !== 'loinc' && kind !== 'snomed') || !migrationName) {
-    console.error('usage: build-dictionary-seed.ts <loinc|snomed> <migration-dir-name>');
+  const [kind, migrationName, flag, onlyArg] = process.argv.slice(2);
+  if ((kind !== 'loinc' && kind !== 'snomed') || !migrationName || (flag && (flag !== '--only' || !onlyArg))) {
+    console.error('usage: build-dictionary-seed.ts <loinc|snomed> <migration-dir-name> [--only code,code]');
     process.exit(1);
   }
+  const only = onlyArg ? new Set(onlyArg.split(',').map((c) => c.trim()).filter(Boolean)) : undefined;
   const root = join(__dirname, '..', 'prisma');
   const rows = JSON.parse(readFileSync(join(root, 'dictionary', `${kind}.json`), 'utf8')) as Array<
     LoincSeedRow | SnomedSeedRow
@@ -87,6 +93,7 @@ function main() {
     if (seen.has(row.code)) throw new Error(`${kind} ${row.code}: duplicate`);
     if (!row.display?.trim()) throw new Error(`${kind} ${row.code}: empty display`);
     seen.add(row.code);
+    if (only && !only.has(row.code)) continue;
 
     let synonyms = row.synonyms ?? null;
     if (kind === 'loinc') {
@@ -102,6 +109,11 @@ function main() {
         row.display.trim(),
       )}, ${sql(synonyms)}, ${sql(row.category)}, CURRENT_TIMESTAMP)`,
     );
+  }
+
+  if (only) {
+    const missing = [...only].filter((c) => !seen.has(c));
+    if (missing.length) throw new Error(`--only codes not in ${kind}.json: ${missing.join(', ')}`);
   }
 
   const body =
