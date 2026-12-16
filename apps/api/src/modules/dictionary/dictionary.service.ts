@@ -475,6 +475,9 @@ function emptyToNull(value: string | undefined): string | null | undefined {
  * synonyms (earlier synonyms weigh more — curated rows lead with the
  * abbreviation the code IS); shorter displays win ties.
  */
+const HISTORY_CONTEXT = /^(fh|h\/o)\s*:|history of|family history/;
+const HISTORY_TOKENS = new Set(['history', 'family', 'fh', 'h/o', 'ho', 'past', 'previous', 'prior']);
+
 function scoreEntry(
   row: Pick<DictionaryEntry, 'code' | 'display' | 'synonyms'>,
   tokens: string[],
@@ -484,9 +487,13 @@ function scoreEntry(
   const display = row.display.toLowerCase();
   const synonyms = (row.synonyms ?? '').toLowerCase();
   const synonymWords = new Set(synonyms.split(/[^a-z0-9%/]+/));
+  const displayWords = display.split(/[^a-z0-9%/]+/);
   let score = 0;
   for (const token of tokens) {
-    if (display.includes(token)) score += 3;
+    // A word that STARTS with the token is the term; letters buried inside
+    // another word are not ("yes" in "eyes").
+    if (displayWords.some((w) => w.startsWith(token))) score += 3;
+    else if (display.includes(token)) score += 1.5;
     else {
       const idx = synonyms.indexOf(token);
       if (idx >= 0) {
@@ -498,6 +505,10 @@ function scoreEntry(
   }
   // A display that IS the query ("Yes", "Heart rate") is the best text hit.
   if (display === text.toLowerCase()) score += 2;
+  // SNOMED "FH: …" / "H/O: …" / "History of …" concepts are a different
+  // question from the condition itself; rank them below it unless the query
+  // asks about history.
+  if (HISTORY_CONTEXT.test(display) && !tokens.some((t) => HISTORY_TOKENS.has(t))) score -= 2.5;
   return score - row.display.length / 1000;
 }
 

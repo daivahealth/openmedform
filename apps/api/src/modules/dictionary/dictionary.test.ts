@@ -280,6 +280,26 @@ describe('DictionaryService — tenant extension', () => {
 });
 
 describe('DictionaryService.searchCandidates — ranking', () => {
+  it('ranks the condition above its family/past-history concepts, unless history is asked for', async () => {
+    const rows = [
+      row({ id: 'fh', system: 'SNOMED', code: '160357008', display: 'FH: Hypertension', synonyms: 'FH HTN' }),
+      row({ id: 'ho', system: 'SNOMED', code: '161501007', display: 'H/O: hypertension' }),
+      row({ id: 'dx', system: 'SNOMED', code: '38341003', display: 'Hypertensive disorder', synonyms: 'HTN high BP hypertension' }),
+    ];
+    const { svc } = harness(rows);
+    expect((await svc.searchCandidates(TENANT_A, 'SNOMED', 'hypertension'))[0].code).toBe('38341003');
+    expect((await svc.searchCandidates(TENANT_A, 'SNOMED', 'family history hypertension'))[0].code).toBe('160357008');
+  });
+
+  it('does not match letters buried inside another word ("yes" in "eyes")', async () => {
+    const { svc } = harness([
+      row({ id: 'eyes', system: 'SNOMED', code: '193699007', display: 'Blindness - both eyes' }),
+      row({ id: 'yes', system: 'SNOMED', code: '373066001', display: 'Yes' }),
+    ]);
+    const out = await svc.searchCandidates(TENANT_A, 'SNOMED', 'yes');
+    expect(out[0].code).toBe('373066001');
+  });
+
   it('a whole-word synonym beats the same letters inside another abbreviation', async () => {
     const { svc } = harness([
       row({ id: 'hbs', system: 'LOINC', code: '4621-9', display: 'Hemoglobin S [Presence] in Blood', synonyms: 'HbS sickle' }),
