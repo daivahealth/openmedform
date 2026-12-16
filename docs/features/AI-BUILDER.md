@@ -38,7 +38,10 @@ so which door the author came through is not visible in the resulting form — s
    repairing dangling `$ref`s and flattening warnings
 5. The Data Schema is **compile-checked under Ajv 2020-12**; output truncated
    mid-object is rejected rather than saved as a partial form
-6. A draft form is created in `REVIEW` status, with per-field confidence and
+6. If the form is not in English, its display strings are translated to English
+   for reviewers — a separate, strings-only call (see
+   [Review translation](#review-translation)); a failure here only adds a warning
+7. A draft form is created in `REVIEW` status, with per-field confidence and
    warnings persisted to `conversion_warning`
 
 ### OpenAI transport and model selection
@@ -158,6 +161,25 @@ A4 from the Print Schema.
 - Generated schemas validated before client delivery
 - AI agents do not write directly to form tables; persistence goes through tenant-scoped form services
 - Production deployments should audit AI operations with provider, user, tenant, form, and version metadata without storing API keys in audit logs
+
+## Review translation
+
+Non-English forms get an English review translation
+([ADR-007](../ADR/007-review-translation.md)) so a reviewer who cannot read the
+source can check fields, options and terminology bindings. The conversion prompt
+declares the source language in `translations.defaultLanguage` and leaves
+`entries` empty; the translation is a separate call
+(`prompts/review-translation-prompt.ts`) that receives only the de-duplicated
+display strings with short context and returns `{ sourceLanguage, translations }`
+— it never sees, and so cannot change, the schema.
+
+It runs after conversion and prompt-based creation of a non-English form, on
+demand from the designer, and after a refine for the strings the refine changed.
+The source language comes from the text's script where that is unambiguous
+(Greek, Arabic, Hebrew, Cyrillic, Indic scripts, Thai, CJK), else the declared
+default, else the model's answer. Usage is metered as `conversion.translate` or
+`designer.translate`; provider, model and token counts are also written to the
+audit entry.
 
 ## Free-Tier Form Quota
 

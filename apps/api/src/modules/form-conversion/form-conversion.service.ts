@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, Logger, NotFoundException } from '@nes
 import { Prisma, type FormType } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
+import { ReviewTranslationService } from '../ai-builder/review-translation.service';
 import { AiUsageService } from '../ai-builder/ai-usage.service';
 import { ProviderRegistry } from '../ai-builder/providers/provider-registry';
 import type {
@@ -9,6 +10,7 @@ import type {
   LlmProvider,
 } from '../ai-builder/providers/llm-provider.interface';
 import { getPdfToJsonFormsPrompt } from '../ai-builder/prompts/pdf-to-jsonforms-prompt';
+import { languageName } from '../ai-builder/prompts/review-translation-prompt';
 import { extractPdfText, renderPdfPagesToImages } from '../../common/utils/pdf-render';
 import { assertConversionOutputComplete } from '../../common/utils/llm-output';
 import {
@@ -124,6 +126,7 @@ export class FormConversionService {
     private readonly aiUsage: AiUsageService,
     private readonly assembler: JsonFormsAssemblerService,
     private readonly formQuota: FormQuotaService,
+    private readonly reviewTranslation?: ReviewTranslationService,
   ) {}
 
   /** Create the job and kick off conversion in the background. */
@@ -215,7 +218,7 @@ export class FormConversionService {
     });
 
     try {
-      const { formId, pageCount, warningCount } = await this.convertToJsonForms(
+      const { formId, pageCount, warningCount, translation } = await this.convertToJsonForms(
         tenantId,
         userId,
         jobId,
@@ -248,6 +251,7 @@ export class FormConversionService {
           // Recorded whether or not it did, so the absence of the flag in a
           // row means "not requested" rather than "not recorded yet".
           extractScriptConfig: input.extractScriptConfig === true,
+          ...(translation ? { reviewTranslation: translation } : {}),
         },
       });
     } catch (err) {
@@ -290,7 +294,12 @@ export class FormConversionService {
     userId: string,
     jobId: string,
     input: ConversionInput,
-  ): Promise<{ formId: string; pageCount?: number; warningCount: number }> {
+  ): Promise<{
+    formId: string;
+    pageCount?: number;
+    warningCount: number;
+    translation?: Record<string, unknown>;
+  }> {
     const providerSet = await this.providerRegistry.getProvidersForTenant(tenantId);
     const baseProvider = this.providerRegistry.getProvider(providerSet, input.providerName);
     if (!baseProvider) {
@@ -574,6 +583,11 @@ export class FormConversionService {
     const assembled = this.assembler.assemble(rawOutput);
     this.recordStructureProbe(assembled, structureProbe);
 
+    const review = await this.addReviewTranslation(tenantId, userId, usageRowIds, assembled, input.providerName, (from) =>
+      this.setStage(jobId, 'TRANSLATING', `${from} → English`),
+    );
+    if (review.warning) sourceWarnings.push(review.warning);
+
     await this.setStage(jobId, 'SAVING');
     const form = await this.createDraftForm(tenantId, userId, input.fileName, {
       dataSchema: assembled.dataSchema as unknown as Prisma.InputJsonValue,
@@ -611,7 +625,62 @@ export class FormConversionService {
       });
     }
 
-    return { formId: form.id, pageCount, warningCount: warnings.length };
+    return { formId: form.id, pageCount, warningCount: warnings.length, translation: review.audit };
+  }
+
+  /**
+   * Add the English review translation (ADR-007) to a freshly generated
+   * non-English form, so a reviewer who cannot read the source can check it
+   * straight away. English forms are left alone (no AI call).
+   *
+   * Never fails the conversion: the form in its own language is the product;
+   * the translation is a review aid that can be regenerated from the designer.
+   * Mutates `assembled.translations` in place on success.
+   */
+  private async addReviewTranslation(
+    tenantId: string,
+    userId: string,
+    usageRowIds: bigint[],
+    assembled: { dataSchema: unknown; uiSchema: unknown; translations: Record<string, unknown> },
+    providerName: string | undefined,
+    onStart?: (sourceLanguageName: string) => Promise<void>,
+  ): Promise<{ audit?: Record<string, unknown>; warning?: string }> {
+    if (!this.reviewTranslation) return {};
+    const definition = { dataSchema: assembled.dataSchema, uiSchema: assembled.uiSchema };
+    const bundle = ReviewTranslationService.normalizeBundle(assembled.translations);
+    const source = ReviewTranslationService.inferSourceLanguage(definition, bundle, 'en');
+    if (!source) return {};
+
+    try {
+      await onStart?.(languageName(source));
+      const result = await this.reviewTranslation.translate({
+        tenantId,
+        userId,
+        collectRowIds: usageRowIds,
+        providerName,
+        operation: 'conversion.translate',
+        definition,
+        bundle,
+      });
+      assembled.translations = result.bundle as unknown as Record<string, unknown>;
+      return {
+        audit: {
+          sourceLanguage: result.sourceLanguage,
+          translated: result.translated,
+          provider: result.provider ?? null,
+          model: result.model ?? null,
+          inputTokens: result.inputTokens,
+          outputTokens: result.outputTokens,
+        },
+      };
+    } catch (err) {
+      this.logger.warn(`Review translation failed: ${err instanceof Error ? err.message : String(err)}`);
+      return {
+        warning:
+          'The English review translation could not be generated. The form itself is complete; ' +
+          'use "Translate to English" in the preview to try again.',
+      };
+    }
   }
 
   /** Create a REVIEW-status draft form + its v1 version. */
@@ -667,6 +736,8 @@ export class FormConversionService {
 
     assertConversionOutputComplete(rawOutput);
     const assembled = this.assembler.assemble(rawOutput);
+    // A form described in Greek is just as hard to review as one uploaded in it.
+    const review = await this.addReviewTranslation(tenantId, userId, usageRowIds, assembled, input.providerName);
 
     const form = await this.createDraftForm(tenantId, userId, input.name, {
       dataSchema: assembled.dataSchema as unknown as Prisma.InputJsonValue,
@@ -678,7 +749,12 @@ export class FormConversionService {
     }, { category: input.category, formType: input.formType });
 
     await this.aiUsage.attachFormId(usageRowIds, form.id);
-    return { form, warnings: assembled.warnings };
+    return {
+      form,
+      warnings: review.warning
+        ? [...assembled.warnings, { type: 'UNCERTAIN_TRANSLATION', message: review.warning }]
+        : assembled.warnings,
+    };
   }
 
   /**

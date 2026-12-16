@@ -246,6 +246,68 @@ export class DesignerController {
   }
 
   /**
+   * Generate the review translation (ADR-007): the form's display strings in
+   * `targetLanguage` (default English) so a reviewer who cannot read the
+   * source can check it. Only missing/stale strings unless `force`.
+   */
+  @Throttle(AI_THROTTLE)
+  @Post(':id/translations/generate')
+  async generateTranslation(
+    @CurrentUser() user: RequestUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: { targetLanguage?: string; force?: boolean; provider?: string },
+    @Ip() ip: string,
+  ) {
+    const targetLanguage = this.parseLanguage(body?.targetLanguage);
+    if (body?.force !== undefined && typeof body.force !== 'boolean') {
+      throw new BadRequestException('force must be a boolean');
+    }
+    return this.designer.generateTranslation(
+      user.tenantId,
+      id,
+      { targetLanguage, force: body?.force, providerName: body?.provider },
+      ip,
+      user.userId,
+    );
+  }
+
+  /**
+   * A reviewer's correction of one translated string. `text: null` clears it.
+   */
+  @Patch(':id/translations')
+  async updateTranslation(
+    @CurrentUser() user: RequestUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: { key?: string; text?: string | null; targetLanguage?: string },
+    @Ip() ip: string,
+  ) {
+    if (!body?.key || typeof body.key !== 'string' || body.key.length > 1000) {
+      throw new BadRequestException('key is required');
+    }
+    if (body.text !== null && (typeof body.text !== 'string' || !body.text.trim())) {
+      throw new BadRequestException('text must be a non-empty string, or null to clear');
+    }
+    if (typeof body.text === 'string' && body.text.length > 5000) {
+      throw new BadRequestException('text is too long');
+    }
+    return this.designer.updateTranslation(
+      user.tenantId,
+      id,
+      { key: body.key, text: body.text, targetLanguage: this.parseLanguage(body.targetLanguage) },
+      ip,
+      user.userId,
+    );
+  }
+
+  private parseLanguage(value: unknown): string | undefined {
+    if (value === undefined) return undefined;
+    if (typeof value !== 'string' || !/^[a-z]{2,3}$/.test(value)) {
+      throw new BadRequestException('targetLanguage must be an ISO 639-1 code such as "en"');
+    }
+    return value;
+  }
+
+  /**
    * The refine conversation for a form — the chat panel's history. Read-only;
    * rows are written by the refine flow itself, so the transcript can only
    * ever say what actually happened.

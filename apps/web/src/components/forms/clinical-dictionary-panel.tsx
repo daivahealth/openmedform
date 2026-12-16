@@ -29,6 +29,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { AlertTriangle, BookMarked, Check, History, Loader2, Plus, Sparkles, X } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
+import { localizeVersion, type ReviewTranslationView } from '@/hooks/use-review-translation';
 
 /** The systems offered for manual binding; P2/P3 add search over them. */
 const SYSTEMS = [
@@ -45,6 +46,22 @@ interface DictionaryPanelProps {
   formId: string;
   dataSchema: unknown;
   uiSchema: unknown;
+  /**
+   * The review translation, when the form is not in English (ADR-007). Each
+   * label then carries its English gloss, so a reviewer who cannot read the
+   * source can judge whether a code fits what the field asks.
+   */
+  review?: ReviewTranslationView;
+}
+
+/** The English under an original label — omitted when there is none or it is identical. */
+function Gloss({ text, original }: { text?: string; original: string }) {
+  if (!text || text === original) return null;
+  return (
+    <span className="block text-xs font-normal italic text-sky-800" lang="en">
+      {text}
+    </span>
+  );
 }
 
 interface CodingTarget {
@@ -459,7 +476,7 @@ function BindingList({
   );
 }
 
-export function ClinicalDictionaryPanel({ formId, dataSchema, uiSchema }: DictionaryPanelProps) {
+export function ClinicalDictionaryPanel({ formId, dataSchema, uiSchema, review }: DictionaryPanelProps) {
   const update = useUpdateCoding(formId);
   const meta = useUpdateFieldMeta(formId);
   const suggest = useSuggestCodes(formId);
@@ -470,6 +487,23 @@ export function ClinicalDictionaryPanel({ formId, dataSchema, uiSchema }: Dictio
     () => (uiSchema ? collectCodedItems(uiSchema as never, dataSchema) : []),
     [uiSchema, dataSchema],
   );
+
+  // The same rows over the English-localized definition: same scopes, same
+  // option codes, only the labels differ — so they line up one to one.
+  const english = useMemo(() => {
+    if (!review || !uiSchema) return undefined;
+    const localized = localizeVersion({ dataSchema, uiSchema, translations: review.bundle }, review.sourceLanguage);
+    if (localized.uiSchema === uiSchema && localized.dataSchema === dataSchema) return undefined;
+    const byScope = new Map<string, { label: string; section?: string; options: Map<string, string> }>();
+    for (const row of collectCodedItems(localized.uiSchema as never, localized.dataSchema)) {
+      byScope.set(row.scope, {
+        label: row.label,
+        section: row.section,
+        options: new Map((row.options ?? []).map((o) => [o.code, o.label])),
+      });
+    }
+    return byScope;
+  }, [review, uiSchema, dataSchema]);
 
   // Effective history per field after section inheritance (ADR-006), keyed by
   // the index-free data path — the same resolution the renderers use.
@@ -545,6 +579,9 @@ export function ClinicalDictionaryPanel({ formId, dataSchema, uiSchema }: Dictio
               <div className="flex items-center justify-between gap-2 pt-1">
                 <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground/70">
                   {row.section}
+                  {row.section && (
+                    <Gloss text={english?.get(row.scope)?.section} original={row.section} />
+                  )}
                 </p>
                 {row.sectionPointer !== undefined && (
                   <HistorySelect
@@ -579,6 +616,7 @@ export function ClinicalDictionaryPanel({ formId, dataSchema, uiSchema }: Dictio
                         <AlertTriangle className="h-3.5 w-3.5" />
                       </span>
                     )}
+                    <Gloss text={english?.get(row.scope)?.label} original={row.label} />
                   </p>
                   <div className="flex flex-wrap items-center gap-2">
                     <HistorySelect
@@ -614,7 +652,10 @@ export function ClinicalDictionaryPanel({ formId, dataSchema, uiSchema }: Dictio
                   <div className="mt-2 space-y-1.5 border-l pl-3">
                     {row.options.map((option) => (
                       <div key={option.code}>
-                        <p className="text-xs text-muted-foreground">{option.label}</p>
+                        <p className="text-xs text-muted-foreground">
+                          {option.label}
+                          <Gloss text={english?.get(row.scope)?.options.get(option.code)} original={option.label} />
+                        </p>
                         <BindingList
                           target={{
                             scope: row.scope,

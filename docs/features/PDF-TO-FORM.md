@@ -22,10 +22,14 @@ covers the mapping, the security model, and the size limits).
    grids) is read visually rather than guessed from text order
 4. For an HTML mock-up, the markup is cleaned to inert semantic HTML — see
    [HTML mock-ups](#html-mock-ups) below
-5. The model emits the separated **Data / UI / Print** schemas plus translations
+5. The model emits the separated **Data / UI / Print** schemas, declaring the
+   source language in `translations.defaultLanguage`
 6. The Data Schema is compile-checked under Ajv 2020-12; per-field confidence and
    warnings are recorded
-7. A draft form is created in `REVIEW` status and the author reviews it, refines
+7. A non-English form gets its English review translation
+   ([ADR-007](../ADR/007-review-translation.md)) — the `TRANSLATING` stage; a
+   failure here adds a warning and never fails the conversion
+8. A draft form is created in `REVIEW` status and the author reviews it, refines
    by prompt, and publishes
 
 ## API

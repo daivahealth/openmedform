@@ -80,7 +80,7 @@ tampering). Each edit creates a new version. JSON Forms only — see [ADR-004](.
 | data_schema | JSONB | JSON Schema 2020-12 (nullable) |
 | ui_schema | JSONB | UI/layout schema (nullable) |
 | print_schema | JSONB | A4 print schema (nullable) |
-| translations | JSONB | Translation bundle (nullable) |
+| translations | JSONB | Translation bundle (nullable): `defaultLanguage` is the form's source language; pointer-keyed entries (`data:…`, `ui:…`) are the review translation, display text only ([ADR-007](../ADR/007-review-translation.md)) |
 | scoring_rules | JSONB | Scoring config used by the server-side engine |
 | metadata | JSONB | Display settings, theme overrides |
 | conversion_metadata | JSONB | Per-field confidence/warnings from AI conversion. Also carries `structureProbe` — written by the server, not the model — recording what a PDF/image page-structure pre-pass detected and rejected, so a reviewer can see what the pipeline actually passed to the model |

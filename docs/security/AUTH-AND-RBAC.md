@@ -141,8 +141,14 @@ clinical operation, and is recorded after the primary write commits.
 - Auth: `auth.register`, `auth.login`, `auth.login.failed` (email + IP)
 - Forms: `form.create`, `form.publish`, `form.archive`, `form.unarchive`, `form.delete`
 - Submissions: `submission.complete`, `submission.sign`
-- Designer: `form.designer.refine`
+- Designer: `form.designer.refine`, `form.translation.generate`,
+  `form.translation.update`
 - Conversion: `ai.convert`, `ai.convert.failed`, `ai.convert.accept`
+
+AI translation runs record `provider`, `model`, `inputTokens` and `outputTokens`
+in `details` — on `form.translation.generate`, and as `reviewTranslation` on
+`ai.convert` and `form.designer.refine` when those runs translated
+([ADR-007](../ADR/007-review-translation.md)).
 
 Each entry captures tenant, user, action, resource type/id, IP address, and a
 JSON `details` payload (e.g. version, engine, content hash, risk level, login

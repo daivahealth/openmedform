@@ -21,6 +21,9 @@ const STAGES = [
   { key: 'READING_SOURCE', label: 'Reading the source file' },
   { key: 'GENERATING', label: 'Generating the form with AI' },
   { key: 'VALIDATING', label: 'Validating & assembling schemas' },
+  // Only non-English forms stop here (ADR-007); an English form goes straight
+  // to SAVING and this row simply checks off with the rest.
+  { key: 'TRANSLATING', label: 'Translating to English for review' },
   { key: 'SAVING', label: 'Saving the draft' },
 ] as const;
 
