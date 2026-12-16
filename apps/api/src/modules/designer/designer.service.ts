@@ -13,6 +13,8 @@ import {
   withoutReviewTranslations,
 } from '../ai-builder/review-translation';
 import type { ImageContent } from '../ai-builder/providers/llm-provider.interface';
+import { DictionaryService, TENANT_DICTIONARY_EDITORS } from '../dictionary/dictionary.service';
+import { collectFieldTargets, targetKey } from '../terminology/form-fields';
 import { JsonFormsAssemblerService, type AssembledJsonForms } from '../form-conversion/jsonforms-assembler.service';
 import { assertConversionOutputComplete } from '../../common/utils/llm-output';
 import {
@@ -48,6 +50,29 @@ interface RefinementImage {
  */
 const REFINE_MAX_TOKENS = 32768;
 
+/** One binding write: the complete new list for a field or one answer option. */
+export interface CodingWrite {
+  scope: string;
+  /** Present -> bind the enum option with this stored code, not the field. */
+  optionCode?: string;
+  /** The complete new binding list; empty clears. */
+  coding: Array<{
+    system: string;
+    code: string;
+    display?: string;
+    source: 'ai' | 'human';
+    confidence?: number;
+    verified: boolean;
+  }>;
+}
+
+/** Code-system URI -> dictionary system, for learning from bindings. */
+const DICTIONARY_SYSTEM_BY_URI: Record<string, 'LOINC' | 'SNOMED' | 'ICD10'> = {
+  'http://loinc.org': 'LOINC',
+  'http://snomed.info/sct': 'SNOMED',
+  'http://hl7.org/fhir/sid/icd-10': 'ICD10',
+};
+
 @Injectable()
 export class DesignerService {
   private readonly logger = new Logger(DesignerService.name);
@@ -59,6 +84,7 @@ export class DesignerService {
     private readonly aiUsage: AiUsageService,
     private readonly assembler: JsonFormsAssemblerService,
     private readonly reviewTranslation?: ReviewTranslationService,
+    private readonly dictionary?: DictionaryService,
   ) {}
 
   async refine(
@@ -388,22 +414,31 @@ export class DesignerService {
   async updateCoding(
     tenantId: string,
     formId: string,
-    input: {
-      scope: string;
-      /** Present -> bind the enum option with this stored code, not the field. */
-      optionCode?: string;
-      /** The complete new binding list; empty clears. */
-      coding: Array<{
-        system: string;
-        code: string;
-        display?: string;
-        source: 'ai' | 'human';
-        confidence?: number;
-        verified: boolean;
-      }>;
-    },
+    input: CodingWrite,
     ipAddress?: string | null,
     userId?: string,
+    role?: string,
+  ) {
+    return this.updateCodingBatch(tenantId, formId, [input], ipAddress, userId, role);
+  }
+
+  /**
+   * Several binding writes in ONE version save and ONE audit row — the
+   * panel's bulk actions ("Approve all ≥ 90%", "bind Yes across the form")
+   * would otherwise race each other read-modify-writing the same draft.
+   * Every target is checked before anything is written: one bad scope fails
+   * the whole batch and nothing changes.
+   *
+   * Newly verified bindings then teach the org's dictionary the field's label
+   * (ADR-008 learning) — best-effort, never failing the write.
+   */
+  async updateCodingBatch(
+    tenantId: string,
+    formId: string,
+    items: CodingWrite[],
+    ipAddress?: string | null,
+    userId?: string,
+    role?: string,
   ) {
     const form = await this.prisma.form.findFirst({
       where: { id: formId, tenantId },
@@ -414,28 +449,50 @@ export class DesignerService {
     if (!latest?.uiSchema) throw new BadRequestException('Form has no definition to code');
 
     const uiSchema = structuredClone(latest.uiSchema) as Record<string, unknown>;
-    const control = this.findControlByScope(
-      (uiSchema.layout ?? uiSchema) as Record<string, unknown>,
-      input.scope,
-    );
-    if (!control) {
-      throw new BadRequestException(`No control with scope "${input.scope}" exists on this form`);
-    }
+    const layout = (uiSchema.layout ?? uiSchema) as Record<string, unknown>;
+    const newlyVerified: Array<{ scope: string; optionCode?: string; system: string; code: string; display?: string }> = [];
 
-    const options = (control.options ??= {}) as Record<string, unknown>;
-    const omf = (options.omf ??= {}) as Record<string, unknown>;
-    if (input.optionCode !== undefined) {
-      const optionCoding = (omf.optionCoding ??= {}) as Record<string, unknown>;
-      if (input.coding.length === 0) delete optionCoding[input.optionCode];
-      else optionCoding[input.optionCode] = input.coding;
-      if (Object.keys(optionCoding).length === 0) delete omf.optionCoding;
-    } else {
-      if (input.coding.length === 0) delete omf.coding;
-      else omf.coding = input.coding;
+    for (const input of items) {
+      const control = this.findControlByScope(layout, input.scope);
+      if (!control) {
+        throw new BadRequestException(`No control with scope "${input.scope}" exists on this form`);
+      }
+      const options = (control.options ??= {}) as Record<string, unknown>;
+      const omf = (options.omf ??= {}) as Record<string, unknown>;
+      const before = (
+        input.optionCode !== undefined
+          ? ((omf.optionCoding as Record<string, unknown> | undefined)?.[input.optionCode] ?? [])
+          : (omf.coding ?? [])
+      ) as Array<{ system?: string; code?: string; verified?: boolean }>;
+      const wasVerified = new Set(
+        before.filter((c) => c?.verified).map((c) => `${c.system}|${c.code}`),
+      );
+      for (const c of input.coding) {
+        if (c.verified && !wasVerified.has(`${c.system}|${c.code}`)) {
+          newlyVerified.push({
+            scope: input.scope,
+            ...(input.optionCode !== undefined ? { optionCode: input.optionCode } : {}),
+            system: c.system,
+            code: c.code,
+            ...(c.display ? { display: c.display } : {}),
+          });
+        }
+      }
+
+      if (input.optionCode !== undefined) {
+        const optionCoding = (omf.optionCoding ??= {}) as Record<string, unknown>;
+        if (input.coding.length === 0) delete optionCoding[input.optionCode];
+        else optionCoding[input.optionCode] = input.coding;
+        if (Object.keys(optionCoding).length === 0) delete omf.optionCoding;
+      } else {
+        if (input.coding.length === 0) delete omf.coding;
+        else omf.coding = input.coding;
+      }
     }
 
     const savedVersion = await this.saveUiSchema(form.id, latest, uiSchema);
 
+    const one = items.length === 1 ? items[0] : undefined;
     await this.audit.record({
       tenantId,
       userId,
@@ -445,14 +502,73 @@ export class DesignerService {
       resourceId: savedVersion.id,
       details: {
         formId: form.id,
-        scope: input.scope,
-        optionCode: input.optionCode ?? null,
-        codes: input.coding.map((c) => `${c.system}|${c.code}|${c.verified ? 'verified' : 'unverified'}`),
+        ...(one
+          ? {
+              scope: one.scope,
+              optionCode: one.optionCode ?? null,
+              codes: one.coding.map((c) => `${c.system}|${c.code}|${c.verified ? 'verified' : 'unverified'}`),
+            }
+          : {
+              items: items.map((i) => ({
+                scope: i.scope,
+                optionCode: i.optionCode ?? null,
+                codes: i.coding.map((c) => `${c.system}|${c.code}|${c.verified ? 'verified' : 'unverified'}`),
+              })),
+            }),
         forkedNewDraft: !!latest.publishedAt,
       },
     });
 
-    return { version: savedVersion.version, uiSchema };
+    const learned = await this.learnLabels(
+      tenantId,
+      userId,
+      role,
+      newlyVerified,
+      uiSchema,
+      latest.dataSchema,
+      (latest as { translations?: unknown }).translations,
+      ipAddress,
+    );
+
+    return { version: savedVersion.version, uiSchema, ...(learned > 0 ? { learned } : {}) };
+  }
+
+  /** Teach the org dictionary the labels of newly verified bindings (ADR-008). */
+  private async learnLabels(
+    tenantId: string,
+    userId: string | undefined,
+    role: string | undefined,
+    verified: Array<{ scope: string; optionCode?: string; system: string; code: string; display?: string }>,
+    uiSchema: unknown,
+    dataSchema: unknown,
+    translations: unknown,
+    ipAddress?: string | null,
+  ): Promise<number> {
+    if (!this.dictionary || verified.length === 0) return 0;
+    // Only roles that may edit the org dictionary teach it.
+    if (!role || !TENANT_DICTIONARY_EDITORS.includes(role)) return 0;
+    try {
+      const targets = new Map(
+        collectFieldTargets(uiSchema, dataSchema, translations).map((t) => [targetKey(t), t]),
+      );
+      const items = verified.flatMap((v) => {
+        const system = DICTIONARY_SYSTEM_BY_URI[v.system];
+        const target = targets.get(targetKey(v));
+        if (!system || !target) return [];
+        return [
+          {
+            system,
+            code: v.code,
+            ...(v.display ? { display: v.display } : {}),
+            labels: [target.label, ...(target.english ? [target.english] : [])],
+          },
+        ];
+      });
+      return await this.dictionary.learnFromBindings(tenantId, userId, items, ipAddress);
+    } catch (err) {
+      this.logger.warn(`Dictionary learning skipped: ${String(err)}`);
+      return 0;
+    }
   }
 
   /**

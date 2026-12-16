@@ -11,6 +11,7 @@ import {
 } from './dictionary-codes';
 import { DictionaryService } from './dictionary.service';
 import { TerminologyService } from '../terminology/terminology.service';
+import { tokenize } from '../terminology/search-text';
 
 const TENANT_A = '10000000-0000-0000-0000-00000000000a';
 const TENANT_B = '10000000-0000-0000-0000-00000000000b';
@@ -195,7 +196,7 @@ describe('DictionaryService — tenant isolation', () => {
     const { svc } = harness(SEED);
     expect(await svc.searchCandidates(TENANT_A, 'SNOMED', 'heart attack')).toEqual([]);
     expect(await svc.searchCandidates(TENANT_B, 'SNOMED', 'heart attack')).toEqual([
-      { code: '22298006', display: 'Myocardial infarction', origin: 'tenant' },
+      { code: '22298006', display: 'Myocardial infarction', origin: 'tenant', match: 'exact' },
     ]);
   });
 
@@ -255,7 +256,7 @@ describe('DictionaryService — tenant extension', () => {
     await expect(svc.update(designer, created.id, { display: 'Pulse' })).rejects.toBeInstanceOf(BadRequestException);
     // Search via the org synonym finds ONE candidate with the standard display.
     expect(await svc.searchCandidates(TENANT_A, 'LOINC', 'PR')).toEqual([
-      { code: '8867-4', display: 'Heart rate', origin: 'global' },
+      { code: '8867-4', display: 'Heart rate', origin: 'global', match: 'exact' },
     ]);
   });
 
@@ -280,6 +281,24 @@ describe('DictionaryService — tenant extension', () => {
 });
 
 describe('DictionaryService.searchCandidates — ranking', () => {
+  it('ranks a concept whose own words are all in a wordy label first, and suggests it', async () => {
+    const rows = [
+      row({ id: 'ka', system: 'SNOMED', code: '410516002', display: 'Known absent' }),
+      row({ id: 'th', system: 'SNOMED', code: '234467004', display: 'Thrombophilia' }),
+      row({ id: 'ow', system: 'SNOMED', code: '238131007', display: 'Overweight' }),
+      row({ id: 'ob', system: 'SNOMED', code: '414916001', display: 'Obesity' }),
+    ];
+    const { svc } = harness(rows);
+    expect((await svc.searchCandidates(TENANT_A, 'SNOMED', 'Known thrombophilia'))[0]).toMatchObject({
+      code: '234467004',
+      match: 'strong',
+    });
+    const obesity = await svc.searchCandidates(TENANT_A, 'SNOMED', 'Obesity (BMI over 30)');
+    expect(obesity[0]).toMatchObject({ code: '414916001', match: 'strong' });
+    // "over" is not "Overweight".
+    expect(obesity.find((c) => c.code === '238131007')?.match ?? 'partial').toBe('partial');
+  });
+
   it('ranks the condition above its family/past-history concepts, unless history is asked for', async () => {
     const rows = [
       row({ id: 'fh', system: 'SNOMED', code: '160357008', display: 'FH: Hypertension', synonyms: 'FH HTN' }),
@@ -316,6 +335,7 @@ describe('DictionaryService.searchCandidates — ranking', () => {
       code: '373066001',
       display: 'Yes',
       origin: 'global',
+      match: 'exact',
     });
   });
 });
@@ -356,8 +376,114 @@ describe('TerminologyService.searchMerged — dictionary first (ADR-008)', () =>
     const systems = await svc.systemsForTenant(TENANT_A);
     expect(systems.find((s) => s.system === 'snomed')).toMatchObject({ available: true, full: false, dictionary: 2 });
     const out = await svc.searchMerged(TENANT_A, 'snomed', 'hypertensive', 8);
-    expect(out).toEqual([{ code: '38341003', display: 'Hypertensive disorder', origin: 'global' }]);
+    expect(out).toEqual([{ code: '38341003', display: 'Hypertensive disorder', origin: 'global', match: 'strong' }]);
     expect(fetchSpy).not.toHaveBeenCalled();
     fetchSpy.mockRestore();
+  });
+});
+
+describe('DictionaryService — match quality and the in-memory index', () => {
+  it('labels exact, strong and partial matches', async () => {
+    const { svc } = harness(SEED);
+    const index = await svc.loadIndex(TENANT_A, 'LOINC');
+    expect(index.search('Heart rate')[0]).toMatchObject({ code: '8867-4', match: 'exact' });
+    // An abbreviation inside a curated synonym list is strong, not exact.
+    expect(index.search('HR')[0]).toMatchObject({ code: '8867-4', match: 'strong' });
+    expect(index.search('heart')[0]).toMatchObject({ code: '8867-4', match: 'strong' });
+    expect(index.search('heart murmur grade')[0]).toMatchObject({ code: '8867-4', match: 'partial' });
+  });
+
+  it('never sees another tenant’s rows, and reports a global code with its standard display', async () => {
+    const { svc } = harness(SEED);
+    expect((await svc.loadIndex(TENANT_A, 'SNOMED')).search('heart attack')).toEqual([]);
+    expect((await svc.loadIndex(TENANT_B, 'SNOMED')).search('heart attack')[0]).toMatchObject({
+      code: '22298006',
+      origin: 'tenant',
+    });
+  });
+
+  it('finds a non-Latin label through a learned synonym', async () => {
+    const rows = [
+      ...SEED,
+      row({ id: 'a-hr', tenantId: TENANT_A, system: 'LOINC', code: '8867-4', display: 'Heart rate', synonyms: 'ഹൃദയമിടിപ്പ്' }),
+    ];
+    const { svc } = harness(rows);
+    expect((await svc.searchCandidates(TENANT_A, 'LOINC', 'ഹൃദയമിടിപ്പ്'))[0]).toMatchObject({
+      code: '8867-4',
+      origin: 'global',
+      display: 'Heart rate',
+      match: 'exact',
+    });
+    expect((await svc.loadIndex(TENANT_A, 'LOINC')).search('ഹൃദയമിടിപ്പ്')[0]).toMatchObject({ code: '8867-4' });
+  });
+});
+
+describe('DictionaryService.learnFromBindings (ADR-008 learning)', () => {
+  it('adds a new label as an org synonym on a global code, without touching the global row', async () => {
+    const { svc, store, audit } = harness(SEED);
+    const learned = await svc.learnFromBindings(TENANT_A, 'u-1', [
+      { system: 'LOINC', code: '8867-4', labels: ['Pulse (apex beat)'] },
+    ]);
+    expect(learned).toBe(1);
+    const own = store.find((r) => r.tenantId === TENANT_A && r.code === '8867-4')!;
+    expect(own).toMatchObject({ display: 'Heart rate', synonyms: 'Pulse (apex beat)' });
+    expect(store.find((r) => r.id === 'g-hr')!.synonyms).toBe('HR pulse');
+    expect(audit.record).toHaveBeenCalledWith(expect.objectContaining({ action: 'dictionary.entry.learn' }));
+    // …and the next form with that label finds it as an exact match.
+    expect((await svc.searchCandidates(TENANT_A, 'LOINC', 'Pulse (apex beat)'))[0]).toMatchObject({
+      code: '8867-4',
+      match: 'exact',
+    });
+    // Tenant B learned nothing.
+    expect((await svc.searchCandidates(TENANT_B, 'LOINC', 'Pulse (apex beat)'))[0]?.match).not.toBe('exact');
+  });
+
+  it('skips labels the code already carries, numbers and duplicates; appends to an existing org row', async () => {
+    const { svc, store } = harness(SEED);
+    expect(
+      await svc.learnFromBindings(TENANT_A, 'u-1', [
+        { system: 'LOINC', code: '8867-4', labels: ['Heart rate', 'HR pulse', '1'] },
+      ]),
+    ).toBe(0);
+    await svc.learnFromBindings(TENANT_A, 'u-1', [{ system: 'LOINC', code: '8867-4', labels: ['Pulse'] }]);
+    await svc.learnFromBindings(TENANT_A, 'u-1', [{ system: 'LOINC', code: '8867-4', labels: ['Apex beat', 'pulse'] }]);
+    expect(store.find((r) => r.tenantId === TENANT_A && r.code === '8867-4')!.synonyms).toBe('Apex beat; Pulse');
+  });
+
+  it('creates an org entry for a code outside the dictionary, and respects retired rows', async () => {
+    const { svc, store } = harness([
+      ...SEED,
+      row({ id: 'a-ret', tenantId: TENANT_A, system: 'SNOMED', code: '22298006', display: 'MI', status: 'RETIRED' }),
+    ]);
+    await svc.learnFromBindings(TENANT_A, 'u-1', [
+      { system: 'LOINC', code: '2345-7', labels: ['Blood sugar'] },
+      { system: 'SNOMED', code: '22298006', display: 'Myocardial infarction', labels: ['Heart attack'] },
+      { system: 'LOINC', code: '8867-5', labels: ['bad check digit'] },
+    ]);
+    expect(store.find((r) => r.tenantId === TENANT_A && r.code === '2345-7')).toMatchObject({
+      display: 'Glucose [Mass/volume] in Serum or Plasma',
+      synonyms: 'Blood sugar',
+    });
+    expect(store.find((r) => r.id === 'a-ret')!.synonyms).toBeNull();
+    expect(store.some((r) => r.code === '8867-5')).toBe(false);
+  });
+});
+
+describe('label tokenizing and one-word abbreviations', () => {
+  it('splits camelCase keys but never a clinical abbreviation', () => {
+    expect(tokenize('heartRate')).toEqual(['heart', 'rate']);
+    expect(tokenize('SpO2')).toEqual(['spo2']);
+    expect(tokenize('HbA1c')).toEqual(['hba1c']);
+  });
+
+  it('ranks the concept a one-word synonym belongs to above concepts merely containing the word', async () => {
+    const rows = [
+      row({ id: 'p', system: 'SNOMED', code: '34742003', display: 'Portal hypertension' }),
+      row({ id: 'h', system: 'SNOMED', code: '38341003', display: 'Hypertensive disorder', synonyms: 'HTN high blood pressure hypertension' }),
+      row({ id: 's', system: 'LOINC', code: '59408-5', display: 'Oxygen saturation in Arterial blood by Pulse oximetry', synonyms: 'SpO2 sats' }),
+    ];
+    const { svc } = harness(rows);
+    expect((await svc.searchCandidates(TENANT_A, 'SNOMED', 'Hypertension'))[0].code).toBe('38341003');
+    expect((await svc.searchCandidates(TENANT_A, 'LOINC', 'SpO2'))[0]).toMatchObject({ code: '59408-5', match: 'strong' });
   });
 });

@@ -17,7 +17,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { Response } from 'express';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { RequestUser } from '../../common/types/jwt-payload.interface';
-import { DesignerService } from './designer.service';
+import { DesignerService, type CodingWrite } from './designer.service';
 import type { ImageContent } from '../ai-builder/providers/llm-provider.interface';
 import { Throttle } from '@nestjs/throttler';
 import { AI_THROTTLE } from '../../common/throttle.config';
@@ -120,57 +120,30 @@ export class DesignerController {
   async updateCoding(
     @CurrentUser() user: RequestUser,
     @Param('id', ParseUUIDPipe) id: string,
-    @Body()
-    body: {
-      scope?: string;
-      optionCode?: string;
-      coding?: Array<{
-        system?: string;
-        code?: string;
-        display?: string;
-        source?: string;
-        confidence?: number;
-        verified?: boolean;
-      }>;
-    },
+    @Body() body: RawCodingWrite,
     @Ip() ip: string,
   ) {
-    if (!body?.scope || typeof body.scope !== 'string') {
-      throw new BadRequestException('scope is required');
-    }
-    if (!Array.isArray(body.coding)) {
-      throw new BadRequestException('coding must be an array (empty clears the binding)');
-    }
-    if (body.coding.length > 10) {
-      throw new BadRequestException('a field carries at most 10 bindings');
-    }
-    const coding = body.coding.map((c, i) => {
-      if (!c?.system || typeof c.system !== 'string' || !c.code || typeof c.code !== 'string') {
-        throw new BadRequestException(`coding[${i}] needs a string system and code`);
-      }
-      if (c.system.length > 200 || c.code.length > 100 || (c.display ?? '').length > 500) {
-        throw new BadRequestException(`coding[${i}] has an over-long value`);
-      }
-      if (c.source !== 'ai' && c.source !== 'human') {
-        throw new BadRequestException(`coding[${i}].source must be 'ai' or 'human'`);
-      }
-      return {
-        system: c.system,
-        code: c.code,
-        ...(c.display ? { display: c.display } : {}),
-        source: c.source as 'ai' | 'human',
-        ...(typeof c.confidence === 'number' ? { confidence: c.confidence } : {}),
-        verified: c.verified === true,
-      };
-    });
+    return this.designer.updateCoding(user.tenantId, id, parseCodingWrite(body, ''), ip, user.userId, user.role);
+  }
 
-    return this.designer.updateCoding(
-      user.tenantId,
-      id,
-      { scope: body.scope, optionCode: body.optionCode, coding },
-      ip,
-      user.userId,
-    );
+  /**
+   * Bulk form of PATCH :id/coding — the panel's "Approve all", "bind this
+   * answer across the form" and accept-suggestion actions. All items land in
+   * one version save and one audit row; one invalid item rejects the batch.
+   */
+  @Patch(':id/coding/batch')
+  async updateCodingBatch(
+    @CurrentUser() user: RequestUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: { items?: RawCodingWrite[] },
+    @Ip() ip: string,
+  ) {
+    if (!Array.isArray(body?.items) || body.items.length === 0) {
+      throw new BadRequestException('items must be a non-empty array');
+    }
+    if (body.items.length > 500) throw new BadRequestException('at most 500 items per batch');
+    const items = body.items.map((item, i) => parseCodingWrite(item, `items[${i}].`));
+    return this.designer.updateCodingBatch(user.tenantId, id, items, ip, user.userId, user.role);
   }
 
   /**
@@ -316,4 +289,57 @@ export class DesignerController {
   listMessages(@CurrentUser() user: RequestUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.designer.listMessages(user.tenantId, id);
   }
+}
+
+interface RawCodingWrite {
+  scope?: string;
+  optionCode?: string;
+  coding?: Array<{
+    system?: string;
+    code?: string;
+    display?: string;
+    source?: string;
+    confidence?: number;
+    verified?: boolean;
+  }>;
+}
+
+/**
+ * The dictionary panel's write path: set/replace/clear the terminology
+ * bindings of one field or one answer option. Validation is deliberate and
+ * boring — this is clinical metadata written by a click.
+ */
+function parseCodingWrite(body: RawCodingWrite | undefined, at: string): CodingWrite {
+  if (!body?.scope || typeof body.scope !== 'string') {
+    throw new BadRequestException(`${at}scope is required`);
+  }
+  if (body.optionCode !== undefined && typeof body.optionCode !== 'string') {
+    throw new BadRequestException(`${at}optionCode must be a string`);
+  }
+  if (!Array.isArray(body.coding)) {
+    throw new BadRequestException(`${at}coding must be an array (empty clears the binding)`);
+  }
+  if (body.coding.length > 10) {
+    throw new BadRequestException(`${at}a field carries at most 10 bindings`);
+  }
+  const coding = body.coding.map((c, i) => {
+    if (!c?.system || typeof c.system !== 'string' || !c.code || typeof c.code !== 'string') {
+      throw new BadRequestException(`${at}coding[${i}] needs a string system and code`);
+    }
+    if (c.system.length > 200 || c.code.length > 100 || (c.display ?? '').length > 500) {
+      throw new BadRequestException(`${at}coding[${i}] has an over-long value`);
+    }
+    if (c.source !== 'ai' && c.source !== 'human') {
+      throw new BadRequestException(`${at}coding[${i}].source must be 'ai' or 'human'`);
+    }
+    return {
+      system: c.system,
+      code: c.code,
+      ...(c.display ? { display: c.display } : {}),
+      source: c.source as 'ai' | 'human',
+      ...(typeof c.confidence === 'number' ? { confidence: c.confidence } : {}),
+      verified: c.verified === true,
+    };
+  });
+  return { scope: body.scope, ...(body.optionCode !== undefined ? { optionCode: body.optionCode } : {}), coding };
 }

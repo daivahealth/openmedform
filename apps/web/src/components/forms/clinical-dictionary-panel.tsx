@@ -2,12 +2,23 @@
 
 /**
  * The clinical dictionary — every field (and answer option) of the form beside
- * its terminology bindings, with approve / remove / manual add (#134).
+ * its terminology bindings (#134, ADR-008).
  *
  * Lives as a tab in the preview page's side panel, next to the chat: mapping
  * review is the same look-adjust-look loop as refining, and the reviewer needs
  * the rendered form in view to judge whether "Oxygen saturation (LOINC
  * 59408-5)" really is what this field asks.
+ *
+ * Three ways to a code, cheapest first:
+ *  1. Inline suggestions — exact/strong matches from the standard dictionary,
+ *     shown under every unmapped field and answer; one click binds (no AI).
+ *  2. Search — one box over every terminology the org can use, opened with
+ *     the field's label; or a checked manual entry.
+ *  3. Suggest codes (AI) — for the whole form or one field; the model only
+ *     chooses among retrieved candidates, and its picks arrive unverified.
+ *
+ * Verified bindings teach the org dictionary the field's label (server-side),
+ * so the next form that asks the same thing gets it as an exact suggestion.
  *
  * Codes never render on the form itself; this panel is their only UI. Rows
  * come from form-core's collectCodedItems so an EMR embedding or an export
@@ -15,7 +26,7 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import api from '@/lib/api';
 import {
   collectCodedItems,
@@ -27,20 +38,35 @@ import {
 import type { OmfCoding, OmfHistoryOptions } from '@openmedform/form-schema-types';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { AlertTriangle, BookMarked, Check, History, Loader2, Plus, Sparkles, X } from 'lucide-react';
-import { useQuery } from '@tanstack/react-query';
+import {
+  AlertTriangle,
+  BookMarked,
+  Check,
+  CheckCheck,
+  History,
+  Loader2,
+  Plus,
+  Search,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { localizeVersion, type ReviewTranslationView } from '@/hooks/use-review-translation';
-
-/** The systems offered for manual binding; P2/P3 add search over them. */
-const SYSTEMS = [
-  { uri: 'http://loinc.org', label: 'LOINC' },
-  { uri: 'http://snomed.info/sct', label: 'SNOMED CT' },
-  { uri: 'http://hl7.org/fhir/sid/icd-10', label: 'ICD-10' },
-] as const;
+import {
+  CodeSearch,
+  ORIGIN_BADGE,
+  SYSTEM_SHORT,
+  type SearchCandidate,
+  type SystemAvailability,
+} from './dictionary-code-search';
+import { SYSTEM_LABEL, SYSTEM_URI, systemKeyOf, type SystemKey } from '@/lib/terminology-codes';
 
 function systemLabel(uri: string): string {
-  return SYSTEMS.find((s) => s.uri === uri)?.label ?? uri.replace(/^https?:\/\//, '');
+  const key = systemKeyOf(uri);
+  return key ? SYSTEM_LABEL[key] : uri.replace(/^https?:\/\//, '');
 }
+
+/** AI suggestions at or above this confidence can be approved in bulk. */
+const BULK_APPROVE_FLOOR = 0.9;
 
 interface DictionaryPanelProps {
   formId: string;
@@ -49,51 +75,26 @@ interface DictionaryPanelProps {
   /**
    * The review translation, when the form is not in English (ADR-007). Each
    * label then carries its English gloss, so a reviewer who cannot read the
-   * source can judge whether a code fits what the field asks.
+   * source can judge whether a code fits what the field asks — and search
+   * opens with the English label.
    */
   review?: ReviewTranslationView;
 }
 
-/** The English under an original label — omitted when there is none or it is identical. */
-function Gloss({ text, original }: { text?: string; original: string }) {
-  if (!text || text === original) return null;
-  return (
-    <span className="block text-xs font-normal italic text-sky-800" lang="en">
-      {text}
-    </span>
-  );
-}
-
-interface CodingTarget {
+/** One write: the complete new binding list of a field or one answer option. */
+interface CodingWrite {
   scope: string;
   optionCode?: string;
-  current: OmfCoding[];
+  coding: OmfCoding[];
 }
 
-interface LoincSearchCandidate {
-  code: string;
-  display: string;
-  /** Standard dictionary (org / global) first, then the full reference source (ADR-008). */
-  origin?: 'tenant' | 'global' | 'reference';
+/** A dictionary match offered inline, tagged with its system. */
+interface InlineCandidate extends SearchCandidate {
+  system: SystemKey;
 }
 
-/** Badge for a search hit's source — steers reviewers to the standard code. */
-const ORIGIN_BADGE: Record<NonNullable<LoincSearchCandidate['origin']>, { label: string; className: string } | null> = {
-  global: { label: 'Standard', className: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' },
-  tenant: { label: 'Org', className: 'bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300' },
-  reference: null,
-};
-
-interface SystemAvailability {
-  system: 'loinc' | 'icd10' | 'snomed';
-  available: boolean;
-  reason?: string;
-  loaded?: number;
-  /** Standard-dictionary entries visible to this org. */
-  dictionary?: number;
-  /** Whether the full source (not just the dictionary) is searchable. */
-  full?: boolean;
-}
+const itemKey = (scope: string, optionCode?: string) =>
+  optionCode !== undefined ? `${scope}::${optionCode}` : scope;
 
 /** Which terminology systems this tenant can use — the SNOMED licensing gate. */
 function useTerminologySystems() {
@@ -104,56 +105,98 @@ function useTerminologySystems() {
   });
 }
 
-/** Code lookup for the add-code form — real codes from the chosen system. */
-function useCodeSearch(system: string, query: string) {
-  return useQuery<{ candidates: LoincSearchCandidate[] }>({
-    queryKey: ['terminology-search', system, query],
+/**
+ * Inline suggestions for every uncoded item. Keyed on the form's shape so a
+ * refine (new fields, new labels) refetches; coding writes invalidate it.
+ */
+function useCodingCandidates(formId: string, shapeKey: string) {
+  return useQuery<Map<string, InlineCandidate[]>>({
+    queryKey: ['coding-candidates', formId, shapeKey],
     queryFn: async () => {
-      const { data } = await api.get('/api/terminology/search', { params: { system, q: query } });
-      return data;
+      const { data } = await api.get<{
+        items: Array<{ scope: string; optionCode?: string; candidates: InlineCandidate[] }>;
+      }>(`/api/forms/${formId}/coding/candidates`);
+      return new Map(data.items.map((i) => [itemKey(i.scope, i.optionCode), i.candidates]));
     },
-    enabled: query.trim().length >= 2 && !!system,
-    staleTime: 60_000,
+    staleTime: 5 * 60_000,
+    enabled: !!shapeKey,
   });
 }
 
-const SYSTEM_KEY: Record<string, 'loinc' | 'icd10' | 'snomed'> = {
-  'http://loinc.org': 'loinc',
-  'http://hl7.org/fhir/sid/icd-10': 'icd10',
-  'http://snomed.info/sct': 'snomed',
-};
-
 /**
- * The retrieve-then-select suggestion pass: AI picks codes for unmapped fields
- * from the loaded LOINC table only — it cannot invent one. Results arrive as
- * amber unverified chips for approval.
+ * The retrieve-then-select AI pass, for the whole form or (with `scope`) one
+ * field and its answers. It picks only among retrieved real codes; results
+ * arrive as amber unverified chips for approval.
  */
 function useSuggestCodes(formId: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async () => {
-      const { data } = await api.post<{ suggested: number; considered: number; skipped: string }>(
-        `/api/forms/${formId}/coding/suggest`,
-      );
-      return data;
+    mutationFn: async (input: { scope?: string } = {}) => {
+      const { data } = await api.post<{
+        suggested: number;
+        considered: number;
+        skipped: string;
+        truncated?: number;
+      }>(`/api/forms/${formId}/coding/suggest`, input.scope ? { scope: input.scope } : {});
+      return { ...data, scope: input.scope };
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['form', formId] });
+      queryClient.invalidateQueries({ queryKey: ['coding-candidates', formId] });
     },
   });
 }
 
-function useUpdateCoding(formId: string) {
+/** Every binding write goes through the batch endpoint — one version save. */
+function useWriteCoding(formId: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (input: { scope: string; optionCode?: string; coding: OmfCoding[] }) => {
-      const { data } = await api.patch(`/api/forms/${formId}/coding`, input);
-      return data;
+    mutationFn: async (items: CodingWrite[]) => {
+      const { data } = await api.patch<{ learned?: number }>(`/api/forms/${formId}/coding/batch`, { items });
+      return { ...data, count: items.length };
     },
-    onSuccess: () => {
+    onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['form', formId] });
+      queryClient.invalidateQueries({ queryKey: ['coding-candidates', formId] });
+      if (data.learned) {
+        // Learned synonyms change what search and the /dictionary page show.
+        queryClient.invalidateQueries({ queryKey: ['terminology-search'] });
+        queryClient.invalidateQueries({ queryKey: ['dictionary'] });
+      }
     },
   });
+}
+
+/** Systems to try first for a field, from what it holds (mirrors the API). */
+function preferredSystems(dataSchema: unknown, scope: string): SystemKey[] {
+  const schema = dataSchema ? (resolveSchemaAtScope(dataSchema as never, scope) as Record<string, unknown> | undefined) : undefined;
+  const t = schema?.type;
+  const types = Array.isArray(t) ? t : [t];
+  const value = (types.includes('array') ? (schema?.items as Record<string, unknown> | undefined) : schema) ?? {};
+  if (Array.isArray(value.enum) || Array.isArray(value.oneOf)) return ['loinc', 'snomed'];
+  if (types.includes('number') || types.includes('integer')) return ['loinc'];
+  if (types.includes('boolean')) return ['snomed', 'loinc'];
+  return ['loinc', 'snomed'];
+}
+
+/** A cheap, stable fingerprint of the form's codable shape. */
+function shapeFingerprint(rows: CodedItemRow[]): string {
+  let h = 5381;
+  const text = rows
+    .map((r) => `${r.scope}|${r.label}|${(r.options ?? []).map((o) => `${o.code}=${o.label}`).join(',')}`)
+    .join(';');
+  for (let i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+  return `${rows.length}:${h}`;
+}
+
+/** The English under an original label — omitted when there is none or it is identical. */
+function Gloss({ text, original }: { text?: string; original: string }) {
+  if (!text || text === original) return null;
+  return (
+    <span className="block text-xs font-normal italic text-sky-800" lang="en">
+      {text}
+    </span>
+  );
 }
 
 /**
@@ -287,7 +330,7 @@ function CodingChip({
       title={coding.display}
     >
       <span className="font-medium">{systemLabel(coding.system)}</span>
-      <span className="font-mono">{coding.code}</span>
+      <span className="whitespace-nowrap font-mono">{coding.code}</span>
       {coding.display && <span className="truncate opacity-80">{coding.display}</span>}
       {coding.verified ? (
         <Check className="h-3 w-3 shrink-0" aria-label="Verified" />
@@ -321,197 +364,252 @@ function CodingChip({
   );
 }
 
-function AddCodeForm({
-  onSubmit,
-  onCancel,
+/** One-click dictionary matches under an unmapped item (no AI). */
+function SuggestionChips({
+  candidates,
+  onAccept,
   busy,
-  systems,
 }: {
-  onSubmit: (coding: OmfCoding) => void;
-  onCancel: () => void;
+  candidates: InlineCandidate[];
+  onAccept: (c: InlineCandidate) => void;
   busy: boolean;
-  systems: SystemAvailability[];
 }) {
-  const [system, setSystem] = useState<string>(SYSTEMS[0].uri);
-  const [code, setCode] = useState('');
-  const [display, setDisplay] = useState('');
-  const [search, setSearch] = useState('');
-  const systemKey = SYSTEM_KEY[system];
-  const availability = systems.find((s) => s.system === systemKey);
-  const searchable = availability?.available === true;
-  const results = useCodeSearch(searchable ? systemKey : '', search);
-
   return (
-    <div className="mt-1 space-y-1.5">
-      {searchable ? (
-        <div>
-          <Input
-            className="h-7 w-full text-xs"
-            placeholder={`Search ${systemLabel(system)} by name…`}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          {search.trim().length >= 2 && (
-            <div className="mt-1 max-h-32 overflow-y-auto rounded-md border bg-background text-xs">
-              {(results.data?.candidates ?? []).map((c) => (
-                <button
-                  key={c.code}
-                  type="button"
-                  className="block w-full truncate px-2 py-1 text-left hover:bg-muted"
-                  onClick={() => {
-                    setCode(c.code);
-                    setDisplay(c.display);
-                    setSearch('');
-                  }}
-                >
-                  {c.origin && ORIGIN_BADGE[c.origin] && (
-                    <span
-                      className={`mr-1 rounded px-1 py-px text-[10px] font-medium ${ORIGIN_BADGE[c.origin]!.className}`}
-                    >
-                      {ORIGIN_BADGE[c.origin]!.label}
-                    </span>
-                  )}
-                  <span className="font-mono">{c.code}</span> {c.display}
-                </button>
-              ))}
-              {results.data && results.data.candidates.length === 0 && (
-                <p className="px-2 py-1 italic text-muted-foreground">No matches.</p>
-              )}
-            </div>
+    <>
+      {candidates.map((c) => (
+        <button
+          key={`${c.system}|${c.code}`}
+          type="button"
+          disabled={busy}
+          onClick={() => onAccept(c)}
+          title={`${c.match === 'exact' ? 'Exact' : 'Close'} match in the ${
+            c.origin === 'tenant' ? "organization's" : c.origin === 'global' ? 'standard' : 'reference'
+          } dictionary — click to bind as verified.`}
+          className="inline-flex max-w-full items-center gap-1 rounded-md border border-dashed border-primary/50 bg-primary/5 px-2 py-1 text-xs text-foreground hover:border-primary hover:bg-primary/10 disabled:opacity-50"
+        >
+          <Plus className="h-3 w-3 shrink-0 text-primary" />
+          <span className="font-medium">{SYSTEM_SHORT[c.system]}</span>
+          <span className="whitespace-nowrap font-mono">{c.code}</span>
+          <span className="truncate opacity-80">{c.display}</span>
+          {c.origin && ORIGIN_BADGE[c.origin] && (
+            <span className={`shrink-0 rounded px-1 py-px text-[10px] font-medium ${ORIGIN_BADGE[c.origin]!.className}`}>
+              {ORIGIN_BADGE[c.origin]!.label}
+            </span>
           )}
-          {/* Searchable, but only the curated dictionary (e.g. SNOMED without a
-              licensed terminology server) — say so, verbatim from the server. */}
-          {availability?.reason && (
-            <p className="mt-0.5 text-[11px] italic text-muted-foreground">{availability.reason}</p>
-          )}
-        </div>
-      ) : (
-        /* The gate, verbatim from the server: why this system cannot be
-           searched here (unloaded table, or SNOMED licensing). Manual code
-           entry below still works — the operator may know a code offline. */
-        availability?.reason && (
-          <p className="text-xs italic text-muted-foreground">{availability.reason}</p>
-        )
-      )}
-      <div className="flex flex-wrap items-center gap-1.5">
-      <select
-        className="h-7 rounded-md border bg-background px-1.5 text-xs"
-        value={system}
-        onChange={(e) => setSystem(e.target.value)}
-        aria-label="Terminology system"
-      >
-        {SYSTEMS.map((s) => (
-          <option key={s.uri} value={s.uri}>
-            {s.label}
-          </option>
-        ))}
-      </select>
-      <Input
-        className="h-7 w-28 text-xs"
-        placeholder="Code"
-        value={code}
-        onChange={(e) => setCode(e.target.value)}
-      />
-      <Input
-        className="h-7 w-40 text-xs"
-        placeholder="Display (optional)"
-        value={display}
-        onChange={(e) => setDisplay(e.target.value)}
-      />
-      <Button
-        type="button"
-        size="sm"
-        className="h-7 text-xs"
-        disabled={!code.trim() || busy}
-        onClick={() =>
-          onSubmit({
-            system,
-            code: code.trim(),
-            ...(display.trim() ? { display: display.trim() } : {}),
-            source: 'human',
-            verified: true,
-          })
-        }
-      >
-        {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Add'}
-      </Button>
-      <Button type="button" variant="ghost" size="sm" className="h-7 text-xs" onClick={onCancel}>
-        Cancel
-      </Button>
-      </div>
-    </div>
+        </button>
+      ))}
+    </>
   );
 }
 
 function BindingList({
-  target,
-  update,
-  addKey,
-  openAdd,
-  setOpenAdd,
+  scope,
+  optionCode,
+  current,
+  write,
+  busy,
+  open,
+  setOpen,
+  suggestions,
+  searchText,
+  preferred,
   systems,
+  onSuggestAi,
+  aiBusy,
 }: {
-  target: CodingTarget;
-  update: ReturnType<typeof useUpdateCoding>;
-  addKey: string;
-  openAdd: string | null;
-  setOpenAdd: (key: string | null) => void;
+  scope: string;
+  optionCode?: string;
+  current: OmfCoding[];
+  write: (items: CodingWrite[]) => void;
+  busy: boolean;
+  open: boolean;
+  setOpen: (open: boolean) => void;
+  suggestions: InlineCandidate[];
+  searchText: string;
+  preferred: SystemKey[];
   systems: SystemAvailability[];
+  /** Fields only: run the AI pass on this one field and its answers. */
+  onSuggestAi?: () => void;
+  aiBusy?: boolean;
 }) {
-  const busy = update.isPending;
-  const write = (coding: OmfCoding[]) =>
-    update.mutate({ scope: target.scope, optionCode: target.optionCode, coding });
+  const set = (coding: OmfCoding[]) => write([{ scope, ...(optionCode !== undefined ? { optionCode } : {}), coding }]);
+  const fresh = suggestions.filter((s) => !current.some((c) => c.code === s.code && systemKeyOf(c.system) === s.system));
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      {target.current.length === 0 && openAdd !== addKey && (
+      {current.length === 0 && !open && fresh.length === 0 && (
         <span className="text-xs italic text-muted-foreground">Not mapped</span>
       )}
-      {target.current.map((coding, i) => (
+      {current.map((coding, i) => (
         <CodingChip
           key={`${coding.system}|${coding.code}`}
           coding={coding}
           busy={busy}
-          onApprove={() =>
-            write(target.current.map((c, j) => (j === i ? { ...c, verified: true } : c)))
-          }
-          onRemove={() => write(target.current.filter((_, j) => j !== i))}
+          onApprove={() => set(current.map((c, j) => (j === i ? { ...c, verified: true } : c)))}
+          onRemove={() => set(current.filter((_, j) => j !== i))}
         />
       ))}
-      {openAdd === addKey ? (
-        <AddCodeForm
+      {current.length === 0 && !open && (
+        <SuggestionChips
+          candidates={fresh}
           busy={busy}
+          onAccept={(c) =>
+            set([{ system: SYSTEM_URI[c.system], code: c.code, display: c.display, source: 'human', verified: true }])
+          }
+        />
+      )}
+      {open ? (
+        <CodeSearch
           systems={systems}
-          onCancel={() => setOpenAdd(null)}
-          onSubmit={(coding) => {
-            write([...target.current, coding]);
-            setOpenAdd(null);
+          initialQuery={searchText}
+          preferred={preferred}
+          busy={busy}
+          onCancel={() => setOpen(false)}
+          onPick={(coding) => {
+            if (!current.some((c) => c.system === coding.system && c.code === coding.code)) {
+              set([...current, coding]);
+            }
+            setOpen(false);
           }}
         />
       ) : (
-        <button
-          type="button"
-          className="inline-flex items-center gap-0.5 text-xs text-primary underline-offset-2 hover:underline"
-          onClick={() => setOpenAdd(addKey)}
-        >
-          <Plus className="h-3 w-3" /> Add code
-        </button>
+        <span className="inline-flex items-center gap-2">
+          <button
+            type="button"
+            className="inline-flex items-center gap-0.5 text-xs text-primary underline-offset-2 hover:underline"
+            onClick={() => setOpen(true)}
+          >
+            <Search className="h-3 w-3" /> {current.length > 0 || fresh.length > 0 ? 'Search' : 'Find code'}
+          </button>
+          {onSuggestAi && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-0.5 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline disabled:opacity-50"
+              onClick={onSuggestAi}
+              disabled={aiBusy}
+              title="Ask AI to pick codes for this field and its answers — only among real retrieved codes. Arrives unverified."
+            >
+              {aiBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />} AI
+            </button>
+          )}
+        </span>
       )}
     </div>
   );
 }
 
+/** Answer labels that repeat across fields ("Yes", "No"…) with any unbound occurrence. */
+interface RepeatedAnswer {
+  label: string;
+  members: Array<{ scope: string; optionCode: string; coding: OmfCoding[] }>;
+  unbound: number;
+  candidates: InlineCandidate[];
+}
+
+function RepeatedAnswers({
+  groups,
+  write,
+  busy,
+  systems,
+}: {
+  groups: RepeatedAnswer[];
+  write: (items: CodingWrite[]) => void;
+  busy: boolean;
+  systems: SystemAvailability[];
+}) {
+  const [searching, setSearching] = useState<string | null>(null);
+  const bindAll = (group: RepeatedAnswer, coding: OmfCoding) =>
+    write(
+      group.members
+        .filter((m) => m.coding.length === 0)
+        .map((m) => ({ scope: m.scope, optionCode: m.optionCode, coding: [coding] })),
+    );
+  if (groups.length === 0) return null;
+  return (
+    <div className="space-y-1.5 rounded-md border border-primary/30 bg-primary/5 p-2">
+      <p className="text-xs font-semibold">Repeated answers</p>
+      <p className="text-[11px] text-muted-foreground">
+        Bind an answer once for every question that offers it.
+      </p>
+      {groups.map((g) => (
+        <div key={g.label} className="flex flex-wrap items-center gap-1.5 text-xs">
+          <span className="min-w-16 font-medium">
+            {g.label} <span className="font-normal text-muted-foreground">×{g.unbound}</span>
+          </span>
+          {searching === g.label ? (
+            <CodeSearch
+              systems={systems}
+              initialQuery={g.label}
+              preferred={['snomed']}
+              busy={busy}
+              onCancel={() => setSearching(null)}
+              onPick={(coding) => {
+                bindAll(g, coding);
+                setSearching(null);
+              }}
+            />
+          ) : (
+            <>
+              {g.candidates.slice(0, 1).map((c) => (
+                <button
+                  key={c.code}
+                  type="button"
+                  disabled={busy}
+                  className="inline-flex items-center gap-1 rounded-md border border-dashed border-primary/50 bg-background px-2 py-0.5 hover:border-primary disabled:opacity-50"
+                  onClick={() =>
+                    bindAll(g, { system: SYSTEM_URI[c.system], code: c.code, display: c.display, source: 'human', verified: true })
+                  }
+                  title={`Bind ${SYSTEM_SHORT[c.system]} ${c.code} to all ${g.unbound} unbound "${g.label}" answers`}
+                >
+                  <CheckCheck className="h-3 w-3 text-primary" />
+                  Bind all to <span className="whitespace-nowrap font-mono">{c.code}</span> {c.display}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="text-primary underline-offset-2 hover:underline"
+                onClick={() => setSearching(g.label)}
+              >
+                {g.candidates.length > 0 ? 'Other code…' : 'Find code…'}
+              </button>
+            </>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+type Filter = 'all' | 'unmapped' | 'review';
+
 export function ClinicalDictionaryPanel({ formId, dataSchema, uiSchema, review }: DictionaryPanelProps) {
-  const update = useUpdateCoding(formId);
+  const writer = useWriteCoding(formId);
   const meta = useUpdateFieldMeta(formId);
   const suggest = useSuggestCodes(formId);
   const { data: systems = [] } = useTerminologySystems();
   const [openAdd, setOpenAdd] = useState<string | null>(null);
+  const [filter, setFilter] = useState<Filter>('all');
+  const [query, setQuery] = useState('');
+  const [aiScope, setAiScope] = useState<string | null>(null);
 
   const rows: CodedItemRow[] = useMemo(
     () => (uiSchema ? collectCodedItems(uiSchema as never, dataSchema) : []),
     [uiSchema, dataSchema],
   );
+  const shapeKey = useMemo(() => (rows.length ? shapeFingerprint(rows) : ''), [rows]);
+  const { data: candidates } = useCodingCandidates(formId, shapeKey);
+  const candidatesFor = (scope: string, optionCode?: string) => candidates?.get(itemKey(scope, optionCode)) ?? [];
+
+  const write = (items: CodingWrite[]) => writer.mutate(items);
+  const busy = writer.isPending;
+
+  useEffect(() => {
+    if (!suggest.isPending) setAiScope(null);
+  }, [suggest.isPending]);
+  const runAi = (scope?: string) => {
+    setAiScope(scope ?? '*');
+    suggest.mutate(scope ? { scope } : {});
+  };
 
   // The same rows over the English-localized definition: same scopes, same
   // option codes, only the labels differ — so they line up one to one.
@@ -545,58 +643,209 @@ export function ClinicalDictionaryPanel({ formId, dataSchema, uiSchema, review }
     return t === 'number' || t === 'integer' || (Array.isArray(t) && (t.includes('number') || t.includes('integer')));
   };
 
-  const mapped = rows.filter(
-    (r) => r.coding.length > 0 || r.options?.some((o) => o.coding.length > 0),
-  ).length;
+  // Progress over every codable item — fields and answer options alike.
+  const stats = useMemo(() => {
+    let total = 0;
+    let mapped = 0;
+    let verified = 0;
+    const count = (coding: OmfCoding[]) => {
+      total += 1;
+      if (coding.length > 0) mapped += 1;
+      if (coding.some((c) => c.verified)) verified += 1;
+    };
+    for (const r of rows) {
+      count(r.coding);
+      for (const o of r.options ?? []) count(o.coding);
+    }
+    return { total, mapped, verified };
+  }, [rows]);
+
+  // Unverified AI picks the reviewer can approve in one go.
+  const confidentAi = useMemo(() => {
+    const items: CodingWrite[] = [];
+    let n = 0;
+    const scan = (scope: string, coding: OmfCoding[], optionCode?: string) => {
+      const hits = coding.filter(
+        (c) => !c.verified && c.source === 'ai' && (c.confidence ?? 0) >= BULK_APPROVE_FLOOR,
+      );
+      if (hits.length === 0) return;
+      n += hits.length;
+      items.push({
+        scope,
+        ...(optionCode !== undefined ? { optionCode } : {}),
+        coding: coding.map((c) => (hits.includes(c) ? { ...c, verified: true } : c)),
+      });
+    };
+    for (const r of rows) {
+      scan(r.scope, r.coding);
+      for (const o of r.options ?? []) scan(r.scope, o.coding, o.code);
+    }
+    return { items, n };
+  }, [rows]);
+
+  const repeated = useMemo<RepeatedAnswer[]>(() => {
+    const groups = new Map<string, RepeatedAnswer>();
+    for (const r of rows) {
+      for (const o of r.options ?? []) {
+        const label = english?.get(r.scope)?.options.get(o.code) ?? o.label;
+        const key = label.trim().toLowerCase();
+        if (!key) continue;
+        const g = groups.get(key) ?? { label: label.trim(), members: [], unbound: 0, candidates: [] };
+        g.members.push({ scope: r.scope, optionCode: o.code, coding: o.coding });
+        if (o.coding.length === 0) {
+          g.unbound += 1;
+          if (g.candidates.length === 0) g.candidates = candidatesFor(r.scope, o.code);
+        }
+        groups.set(key, g);
+      }
+    }
+    return [...groups.values()]
+      .filter((g) => g.members.length >= 2 && g.unbound >= 2)
+      .sort((a, b) => b.unbound - a.unbound)
+      .slice(0, 8);
+    // candidatesFor reads `candidates`
+  }, [rows, english, candidates]);
+
+  const needle = query.trim().toLowerCase();
+  const visible = rows.filter((row) => {
+    const items = [row.coding, ...(row.options ?? []).map((o) => o.coding)];
+    if (filter === 'unmapped' && !items.some((c) => c.length === 0)) return false;
+    if (filter === 'review' && !items.some((c) => c.some((x) => !x.verified))) return false;
+    if (!needle) return true;
+    const en = english?.get(row.scope);
+    return [
+      row.label,
+      row.section,
+      en?.label,
+      en?.section,
+      ...(row.options ?? []).map((o) => o.label),
+      ...row.coding.map((c) => `${c.code} ${c.display ?? ''}`),
+    ].some((t) => t?.toLowerCase().includes(needle));
+  });
+  const reviewCount = rows.reduce(
+    (n, r) => n + [r.coding, ...(r.options ?? []).map((o) => o.coding)].filter((c) => c.some((x) => !x.verified)).length,
+    0,
+  );
 
   let lastSection: string | undefined;
+  const pct = (n: number) => (stats.total ? Math.round((n / stats.total) * 100) : 0);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex items-center justify-between gap-2 border-b px-4 py-2 text-xs text-muted-foreground">
-        <span>
-          {rows.length} field{rows.length === 1 ? '' : 's'} · {mapped} mapped ·{' '}
-          <span title="Codes are stored inside the form definition and travel with every submission.">
-            SNOMED / LOINC / ICD
+      <div className="space-y-2 border-b px-4 py-2">
+        <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span title="Fields and answer options. Codes are stored inside the form definition and travel with every submission.">
+            {stats.mapped}/{stats.total} coded · {stats.verified} verified
           </span>
-        </span>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="h-7 shrink-0 text-xs"
-          onClick={() => suggest.mutate()}
-          disabled={suggest.isPending}
-          title="AI picks LOINC codes for unmapped fields — only from the loaded LOINC table, never invented. Suggestions appear unverified for your approval."
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-7 shrink-0 text-xs"
+            onClick={() => runAi()}
+            disabled={suggest.isPending}
+            title="AI picks LOINC / SNOMED CT codes for every unmapped field and answer — only among real codes retrieved from the dictionary, never invented. Suggestions appear unverified for your approval."
+          >
+            {suggest.isPending && aiScope === '*' ? (
+              <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+            ) : (
+              <Sparkles className="mr-1 h-3 w-3" />
+            )}
+            Suggest codes
+          </Button>
+        </div>
+        <div
+          className="flex h-1.5 overflow-hidden rounded-full bg-muted"
+          role="progressbar"
+          aria-valuenow={pct(stats.mapped)}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-label="Coded"
         >
-          {suggest.isPending ? (
-            <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-          ) : (
-            <Sparkles className="mr-1 h-3 w-3" />
-          )}
-          Suggest codes
-        </Button>
+          <div className="bg-green-500" style={{ width: `${pct(stats.verified)}%` }} />
+          <div className="bg-amber-400" style={{ width: `${pct(stats.mapped - stats.verified)}%` }} />
+        </div>
+        <div className="flex items-center gap-2">
+          <div className="flex shrink-0 overflow-hidden rounded-md border text-[11px]" role="tablist">
+            {(
+              [
+                ['all', `All ${rows.length}`],
+                ['unmapped', 'Unmapped'],
+                ['review', `Needs review${reviewCount ? ` ${reviewCount}` : ''}`],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                role="tab"
+                aria-selected={filter === value}
+                className={'px-2 py-1 ' + (filter === value ? 'bg-primary text-primary-foreground' : 'hover:bg-muted')}
+                onClick={() => setFilter(value)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <Input
+            className="h-7 min-w-0 flex-1 text-xs"
+            placeholder="Filter fields…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            aria-label="Filter fields"
+          />
+        </div>
       </div>
       {suggest.isSuccess && (
         <p className="border-b bg-muted/40 px-4 py-1.5 text-xs text-muted-foreground">
           {suggest.data.suggested > 0
-            ? `${suggest.data.suggested} suggestion${suggest.data.suggested === 1 ? '' : 's'} added (of ${suggest.data.considered} fields considered) — review the amber chips and approve.`
+            ? `${suggest.data.suggested} suggestion${suggest.data.suggested === 1 ? '' : 's'} added (of ${suggest.data.considered} considered) — review the amber chips and approve.`
             : suggest.data.skipped || 'No confident suggestions found.'}
+          {suggest.data.truncated
+            ? ` ${suggest.data.truncated} more items were over this run's limit — run it again for the rest.`
+            : ''}
         </p>
       )}
       {suggest.isError && (
         <p className="border-b bg-red-50 px-4 py-1.5 text-xs text-red-900">
-          {(suggest.error as { response?: { data?: { message?: string } } })?.response?.data
-            ?.message ?? 'Suggestion failed.'}
+          {(suggest.error as { response?: { data?: { message?: string } } })?.response?.data?.message ??
+            'Suggestion failed.'}
         </p>
+      )}
+      {confidentAi.n > 0 && (
+        <div className="flex items-center justify-between gap-2 border-b bg-amber-50 px-4 py-1.5 text-xs text-amber-900">
+          <span>
+            {confidentAi.n} AI suggestion{confidentAi.n === 1 ? '' : 's'} at ≥ {Math.round(BULK_APPROVE_FLOOR * 100)}%
+            confidence.
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-6 bg-background text-xs"
+            disabled={busy}
+            onClick={() => write(confidentAi.items)}
+          >
+            <CheckCheck className="mr-1 h-3 w-3" /> Approve all
+          </Button>
+        </div>
       )}
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
         {rows.length === 0 && (
-          <p className="py-8 text-center text-sm text-muted-foreground">
-            This form has no fields yet.
+          <p className="py-8 text-center text-sm text-muted-foreground">This form has no fields yet.</p>
+        )}
+        {filter !== 'review' && !needle && (
+          <RepeatedAnswers groups={repeated} write={write} busy={busy} systems={systems} />
+        )}
+        {rows.length > 0 && visible.length === 0 && (
+          <p className="py-6 text-center text-xs text-muted-foreground">
+            {filter === 'unmapped' && !needle
+              ? 'Every field and answer has a code.'
+              : filter === 'review' && !needle
+                ? 'Nothing waiting for review.'
+                : 'No fields match.'}
           </p>
         )}
-        {rows.map((row) => {
+        {visible.map((row) => {
           const field = historyByPath.get(row.path);
           const sectionOwn = ownHistoryAtPointer(uiSchema, row.sectionPointer);
           const sectionHeader =
@@ -604,9 +853,7 @@ export function ClinicalDictionaryPanel({ formId, dataSchema, uiSchema, review }
               <div className="flex items-center justify-between gap-2 pt-1">
                 <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground/70">
                   {row.section}
-                  {row.section && (
-                    <Gloss text={english?.get(row.scope)?.section} original={row.section} />
-                  )}
+                  {row.section && <Gloss text={english?.get(row.scope)?.section} original={row.section} />}
                 </p>
                 {row.sectionPointer !== undefined && (
                   <HistorySelect
@@ -626,6 +873,9 @@ export function ClinicalDictionaryPanel({ formId, dataSchema, uiSchema, review }
           const ownHistory = field && field.history && !field.historyInherited ? field.history : undefined;
           const effectiveOn = field?.history && field.history.show !== 'none';
           const unverified = effectiveOn && !row.coding.some((c) => c.verified);
+          const en = english?.get(row.scope);
+          const fieldText = en?.label ?? row.label;
+          const preferred = preferredSystems(dataSchema, row.scope);
           return (
             <div key={row.scope} className="space-y-1">
               {sectionHeader}
@@ -641,7 +891,7 @@ export function ClinicalDictionaryPanel({ formId, dataSchema, uiSchema, review }
                         <AlertTriangle className="h-3.5 w-3.5" />
                       </span>
                     )}
-                    <Gloss text={english?.get(row.scope)?.label} original={row.label} />
+                    <Gloss text={en?.label} original={row.label} />
                   </p>
                   <div className="flex flex-wrap items-center gap-2">
                     <HistorySelect
@@ -666,44 +916,56 @@ export function ClinicalDictionaryPanel({ formId, dataSchema, uiSchema, review }
                   </div>
                 </div>
                 <BindingList
-                  target={{ scope: row.scope, current: row.coding }}
-                  update={update}
-                  addKey={row.scope}
-                  openAdd={openAdd}
-                  setOpenAdd={setOpenAdd}
+                  scope={row.scope}
+                  current={row.coding}
+                  write={write}
+                  busy={busy}
+                  open={openAdd === row.scope}
+                  setOpen={(o) => setOpenAdd(o ? row.scope : null)}
+                  suggestions={candidatesFor(row.scope)}
+                  searchText={fieldText}
+                  preferred={preferred}
                   systems={systems}
+                  onSuggestAi={() => runAi(row.scope)}
+                  aiBusy={suggest.isPending && (aiScope === row.scope || aiScope === '*')}
                 />
                 {row.options && (
                   <div className="mt-2 space-y-1.5 border-l pl-3">
-                    {row.options.map((option) => (
-                      <div key={option.code}>
-                        <p className="text-xs text-muted-foreground">
-                          {option.label}
-                          <Gloss text={english?.get(row.scope)?.options.get(option.code)} original={option.label} />
-                        </p>
-                        <BindingList
-                          target={{
-                            scope: row.scope,
-                            optionCode: option.code,
-                            current: option.coding,
-                          }}
-                          update={update}
-                          addKey={`${row.scope}::${option.code}`}
-                          openAdd={openAdd}
-                          setOpenAdd={setOpenAdd}
-                          systems={systems}
-                        />
-                      </div>
-                    ))}
+                    {row.options.map((option) => {
+                      const key = itemKey(row.scope, option.code);
+                      const optionEnglish = en?.options.get(option.code);
+                      return (
+                        <div key={option.code}>
+                          <p className="text-xs text-muted-foreground">
+                            {option.label}
+                            <Gloss text={optionEnglish} original={option.label} />
+                          </p>
+                          <BindingList
+                            scope={row.scope}
+                            optionCode={option.code}
+                            current={option.coding}
+                            write={write}
+                            busy={busy}
+                            open={openAdd === key}
+                            setOpen={(o) => setOpenAdd(o ? key : null)}
+                            suggestions={candidatesFor(row.scope, option.code)}
+                            searchText={optionEnglish ?? option.label}
+                            preferred={['snomed']}
+                            systems={systems}
+                          />
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
             </div>
           );
         })}
-        {update.isError && (
+        {writer.isError && (
           <p className="text-xs text-destructive">
-            {update.error instanceof Error ? update.error.message : 'Could not save the binding.'}
+            {(writer.error as { response?: { data?: { message?: string } } })?.response?.data?.message ??
+              'Could not save the binding.'}
           </p>
         )}
         {meta.isError && (
@@ -714,9 +976,12 @@ export function ClinicalDictionaryPanel({ formId, dataSchema, uiSchema, review }
         )}
       </div>
       <div className="flex items-center gap-2 border-t px-4 py-2 text-xs text-muted-foreground">
-        <BookMarked className="h-3.5 w-3.5" />
-        Approving marks a code as clinically verified. Codes, previous-values settings and units are
-        stored in the form definition and audited.
+        <BookMarked className="h-3.5 w-3.5 shrink-0" />
+        <span>
+          Dashed chips are dictionary matches — one click binds. Approving marks a code as clinically verified and
+          teaches your organization&apos;s dictionary the field&apos;s wording. Everything is stored in the form
+          definition and audited.
+        </span>
       </div>
     </div>
   );

@@ -91,6 +91,29 @@ migration and on the dictionary page.
   repository. Applied migrations are never edited, and the seed inserts are idempotent, so a runtime
   edit to a global row is not overwritten.
 - Dictionary writes are audited (`dictionary.entry.create`, `.update`, `.retire`, `.restore`).
-- Not covered by this decision: remembering which code a label was bound to before (label → code
-  memory), value sets per field, and mappings between systems. The dictionary is the foundation those
-  would build on.
+- Not covered by this decision: value sets per field and mappings between systems. The dictionary is
+  the foundation those would build on. (Label → code memory was added later — see the amendment.)
+
+## Amendment (2026-12-16): the dictionary learns from verified bindings
+
+Reviewers kept re-mapping the same wording form after form, and a curated name rarely matches a
+form's label word for word ("Personal history of VTE" vs "History of thromboembolism of vein"). So
+when a binding becomes **verified** in the Dictionary panel, the field's label (and its English review
+translation, [ADR-007](./007-review-translation.md)) is stored as an **organization synonym** of that
+code:
+
+- on the organization's extension row when the code is standard (the global row is never touched);
+- on a new organization entry when the code was not in the dictionary (bound from the full LOINC
+  table), so the organization's dictionary grows with the codes it actually uses.
+
+A label that is a whole synonym ranks as an **exact** match, so the next form that asks the same
+thing, in the same words or language, gets that code as a one-click inline suggestion. Learning is
+per organization (it never leaks across tenants), only for roles that may edit the organization's
+dictionary, skips labels the code already carries, never re-learns onto a retired entry, is
+best-effort (a failure never fails the binding) and is audited `dictionary.entry.learn`. Learned
+synonyms are ordinary synonyms: visible and editable on `/dictionary`, and retiring the entry stops
+them.
+
+The same change gave search results a `match` quality (`exact` / `strong` / `partial`) and made the
+panel offer exact and strong dictionary matches inline, without AI, under every unmapped field —
+see [Clinical Terminology](../features/CLINICAL-TERMINOLOGY.md#the-dictionary-panel).

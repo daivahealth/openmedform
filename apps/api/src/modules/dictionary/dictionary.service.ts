@@ -24,11 +24,30 @@ import type {
 /** Where a dictionary row comes from, as the UI badges it. */
 export type DictionaryOrigin = 'global' | 'tenant';
 
+/**
+ * How well a candidate matches the query: `exact` — the code, the display or
+ * one whole synonym IS the query; `strong` — every query word is a display
+ * word or a synonym word; `partial` — only some words matched. The panel
+ * offers exact/strong hits as one-click suggestions, never partial ones.
+ */
+export type MatchQuality = 'exact' | 'strong' | 'partial';
+
 export interface DictionaryCandidate {
   code: string;
   display: string;
   origin: DictionaryOrigin;
+  match: MatchQuality;
 }
+
+/** An in-memory, per-request view of one system's visible dictionary. */
+export interface DictionaryIndex {
+  search(query: string, limit?: number): DictionaryCandidate[];
+}
+
+/** Learned labels kept per tenant row — enough for real variety, bounded. */
+const MAX_LEARNED_SYNONYMS = 40;
+/** Separator for learned synonym phrases (curated rows use free text). */
+const SYNONYM_SEPARATOR = '; ';
 
 export interface DictionaryEntryView {
   id: string;
@@ -345,6 +364,14 @@ export class DictionaryService {
                 { display: { contains: token, mode: 'insensitive' as const } },
                 { synonyms: { contains: token, mode: 'insensitive' as const } },
               ]),
+              // Text with no Latin tokens (a Malayalam or Arabic label) can
+              // still hit a synonym the org learned from an approval.
+              ...(tokens.length === 0
+                ? [
+                    { display: { equals: text, mode: 'insensitive' as const } },
+                    { synonyms: { contains: text, mode: 'insensitive' as const } },
+                  ]
+                : []),
             ],
           },
         ],
@@ -352,38 +379,170 @@ export class DictionaryService {
       take: RANK_POOL,
     });
 
-    const byCode = new Map<string, { display: string; origin: DictionaryOrigin; score: number }>();
-    for (const row of pool) {
-      const score = scoreEntry(row, tokens, text);
-      const prior = byCode.get(row.code);
-      const isGlobal = row.tenantId === null;
-      if (!prior) {
-        byCode.set(row.code, { display: row.display, origin: isGlobal ? 'global' : 'tenant', score });
-      } else {
-        prior.score = Math.max(prior.score, score);
-        if (isGlobal) {
-          prior.display = row.display;
-          prior.origin = 'global';
-        }
-      }
-    }
-    const top = [...byCode.entries()].sort((a, b) => b[1].score - a[1].score).slice(0, limit);
+    const top = collapseAndRank(pool, tokens, text, limit);
     // A hit on an org synonym of a STANDARD code is still the standard code.
-    const tenantOnly = top.filter(([, v]) => v.origin === 'tenant');
+    const tenantOnly = top.filter((c) => c.origin === 'tenant');
     if (tenantOnly.length > 0) {
       const globals = await this.prisma.dictionaryEntry.findMany({
-        where: { tenantId: null, system, code: { in: tenantOnly.map(([code]) => code) } },
+        where: { tenantId: null, system, code: { in: tenantOnly.map((c) => c.code) } },
         select: { code: true, display: true },
       });
       for (const g of globals) {
-        const hit = byCode.get(g.code);
+        const hit = top.find((c) => c.code === g.code);
         if (hit) {
           hit.origin = 'global';
           hit.display = g.display;
         }
       }
     }
-    return top.map(([code, v]) => ({ code, display: v.display, origin: v.origin }));
+    return top;
+  }
+
+  /**
+   * Every ACTIVE entry of one system visible to the tenant, loaded once and
+   * searched in memory — for whole-form passes (inline suggestions, the AI
+   * pass) that would otherwise run one query per field. A system holds about
+   * a thousand curated rows plus the org's own, so this is cheap.
+   */
+  async loadIndex(
+    tenantId: string,
+    system: Exclude<DictionarySystemName, 'LOCAL'>,
+  ): Promise<DictionaryIndex> {
+    const rows = await this.prisma.dictionaryEntry.findMany({
+      where: { AND: [this.visibleTo(tenantId), { system, status: 'ACTIVE' }] },
+    });
+    const globalDisplay = new Map(rows.filter((r) => r.tenantId === null).map((r) => [r.code, r.display]));
+    const cache = new Map<string, DictionaryCandidate[]>();
+    return {
+      search(query: string, limit = 8) {
+        const text = query.trim();
+        const key = `${limit}|${text.toLowerCase()}`;
+        const cached = cache.get(key);
+        if (cached) return cached.map((c) => ({ ...c }));
+        const tokens = tokenize(text);
+        const top =
+          text.length === 0
+            ? []
+            : collapseAndRank(
+                rows.filter((r) => couldMatch(r, tokens, text)),
+                tokens,
+                text,
+                limit,
+              );
+        for (const c of top) {
+          const display = globalDisplay.get(c.code);
+          if (display) {
+            c.origin = 'global';
+            c.display = display;
+          }
+        }
+        cache.set(key, top);
+        return top.map((c) => ({ ...c }));
+      },
+    };
+  }
+
+  /**
+   * Learn from a reviewer's verified binding: the field label they bound
+   * becomes an org synonym of that code, so the next form that asks the same
+   * thing — in the same words, or the same language — finds it first.
+   *
+   * Writes only the CALLER's tenant rows (never global). A code already in
+   * the global dictionary gets a synonyms-only extension row; a code that is
+   * not in the dictionary at all (picked from the full LOINC table) gets a
+   * tenant entry, so the org's dictionary grows with what it actually uses.
+   * Retired tenant rows are respected — nothing is re-learned onto them.
+   * Best-effort: callers must not fail the binding when this throws.
+   */
+  async learnFromBindings(
+    tenantId: string,
+    userId: string | undefined,
+    items: Array<{
+      system: Exclude<DictionarySystemName, 'LOCAL'>;
+      code: string;
+      display?: string;
+      labels: string[];
+    }>,
+    ipAddress?: string | null,
+  ): Promise<number> {
+    let learned = 0;
+    for (const item of items) {
+      const normalized = normalizeCode(item.system, item.code);
+      if ('error' in normalized) continue;
+      const code = normalized.code;
+      const [global, own] = await Promise.all([
+        this.prisma.dictionaryEntry.findFirst({ where: { tenantId: null, system: item.system, code } }),
+        this.prisma.dictionaryEntry.findFirst({ where: { tenantId, system: item.system, code } }),
+      ]);
+      if (own?.status === 'RETIRED') continue;
+
+      const known = (phrase: string) =>
+        [global, own].some(
+          (row) =>
+            !!row &&
+            (row.code.toLowerCase() === phrase ||
+              row.display.trim().toLowerCase() === phrase ||
+              synonymPhrases(row.synonyms).includes(phrase)),
+        );
+      const fresh: string[] = [];
+      for (const raw of item.labels) {
+        const label = raw.replace(/\s+/g, ' ').trim();
+        const phrase = label.toLowerCase();
+        if (label.length < 2 || label.length > 120 || /^\d+$/.test(label)) continue;
+        if (known(phrase) || fresh.some((f) => f.toLowerCase() === phrase)) continue;
+        fresh.push(label);
+      }
+      if (fresh.length === 0) continue;
+
+      let rowId: string;
+      if (own) {
+        const existing = (own.synonyms ?? '').trim();
+        // Learned phrases go first: earlier synonyms rank higher.
+        const merged = [...fresh, ...(existing ? [existing] : [])].join(SYNONYM_SEPARATOR);
+        if (synonymPhrases(own.synonyms).length >= MAX_LEARNED_SYNONYMS) continue;
+        await this.prisma.dictionaryEntry.update({
+          where: { id: own.id },
+          data: { synonyms: merged.slice(0, 4000), updatedBy: userId ?? null },
+        });
+        rowId = own.id;
+      } else {
+        const display =
+          global?.display || item.display?.trim() || (await this.referenceDisplay(item.system, code));
+        if (!display) continue;
+        try {
+          const row = await this.prisma.dictionaryEntry.create({
+            data: {
+              tenantId,
+              system: item.system,
+              systemUri: null,
+              code,
+              display,
+              synonyms: fresh.join(SYNONYM_SEPARATOR),
+              category: global?.category ?? null,
+              notes: 'Learned from a verified form binding.',
+              createdBy: userId ?? null,
+              updatedBy: userId ?? null,
+            },
+          });
+          rowId = row.id;
+        } catch (err) {
+          // A concurrent learn created it first — fine, skip.
+          if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') continue;
+          throw err;
+        }
+      }
+      learned += 1;
+      await this.audit.record({
+        tenantId,
+        userId,
+        ipAddress,
+        action: 'dictionary.entry.learn',
+        resourceType: 'dictionary_entry',
+        resourceId: rowId,
+        details: { system: item.system, code, synonyms: fresh, extendsGlobal: !!global, created: !own },
+      });
+    }
+    return learned;
   }
 
   /** ACTIVE dictionary entries visible to a tenant, per system. */
@@ -492,7 +651,10 @@ function scoreEntry(
   for (const token of tokens) {
     // A word that STARTS with the token is the term; letters buried inside
     // another word are not ("yes" in "eyes").
-    if (displayWords.some((w) => w.startsWith(token))) score += 3;
+    if (displayWords.some((w) => wordEq(w, token))) score += 3;
+    // A word that merely starts with it is what someone is still typing
+    // ("hem…"), weaker than the word itself ("age" is not "agent").
+    else if (displayWords.some((w) => w.startsWith(token))) score += 2;
     else if (display.includes(token)) score += 1.5;
     else {
       const idx = synonyms.indexOf(token);
@@ -503,8 +665,21 @@ function scoreEntry(
       }
     }
   }
+  // A one-word query that is this concept's own abbreviation or synonym
+  // ("hypertension" on "Hypertensive disorder", "pulse" on "Heart rate")
+  // beats a longer concept that merely contains the word.
+  if (
+    tokens.length === 1 &&
+    synonymWords.has(tokens[0]) &&
+    !displayWords.some((w) => wordEq(w, tokens[0]))
+  ) {
+    score += 3;
+  }
   // A display that IS the query ("Yes", "Heart rate") is the best text hit.
   if (display === text.toLowerCase()) score += 2;
+  // …and a concept whose own words are all in the query is what it asks
+  // ("Thrombophilia" for "Known thrombophilia", over "Known absent").
+  score += 2 * displayCoverage(row.display, tokens);
   // SNOMED "FH: …" / "H/O: …" / "History of …" concepts are a different
   // question from the condition itself; rank them below it unless the query
   // asks about history.
@@ -517,4 +692,115 @@ function rank(rows: DictionaryEntry[], tokens: string[], text: string): Dictiona
     .map((row) => ({ row, score: scoreEntry(row, tokens, text) + (row.tenantId ? 0.01 : 0) }))
     .sort((a, b) => b.score - a.score)
     .map(({ row }) => row);
+}
+
+/** The whole phrases of a synonyms string (learned ones are `; `-separated). */
+function synonymPhrases(synonyms: string | null): string[] {
+  return (synonyms ?? '')
+    .split(/[;|]/)
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/** Cheap prefilter for the in-memory index — mirrors the SQL pool query. */
+function couldMatch(
+  row: Pick<DictionaryEntry, 'code' | 'display' | 'synonyms'>,
+  tokens: string[],
+  text: string,
+): boolean {
+  const t = text.toLowerCase();
+  if (row.code.toLowerCase() === t) return true;
+  const display = row.display.toLowerCase();
+  const synonyms = (row.synonyms ?? '').toLowerCase();
+  if (tokens.length === 0) return display === t || synonyms.includes(t);
+  return tokens.some((token) => display.includes(token) || synonyms.includes(token));
+}
+
+/** The same word, or a plural/inflection of it ("cancer"/"cancers"); never a mere prefix ("over"/"overweight"). */
+function wordEq(a: string, b: string): boolean {
+  if (a === b) return true;
+  const [short, long] = a.length < b.length ? [a, b] : [b, a];
+  return short.length >= 4 && long.startsWith(short) && long.length - short.length <= 2;
+}
+
+/**
+ * How much of the concept's OWN name the query covers (0..1). A form label
+ * is usually wordier than the concept ("Known thrombophilia",
+ * "Obesity (BMI over 30)"): a concept whose every word is in the label is
+ * what the label asks, even when the label has extra words.
+ */
+function displayCoverage(display: string, tokens: string[]): number {
+  const words = tokenize(display);
+  if (words.length === 0) return 0;
+  return words.filter((w) => tokens.some((t) => wordEq(w, t))).length / words.length;
+}
+
+/** See {@link MatchQuality}. */
+export function matchQuality(
+  row: Pick<DictionaryEntry, 'code' | 'display' | 'synonyms'>,
+  tokens: string[],
+  text: string,
+): MatchQuality {
+  const t = text.trim().toLowerCase();
+  if (!t) return 'partial';
+  const display = row.display.toLowerCase();
+  const synonyms = (row.synonyms ?? '').toLowerCase();
+  if (row.code.toLowerCase() === t || display === t || synonymPhrases(row.synonyms).includes(t)) {
+    return 'exact';
+  }
+  const synonymWords = new Set(synonyms.split(/[^a-z0-9%/]+/));
+  // A one-word query that is one of the curated abbreviations ("SpO2").
+  if (!/\s/.test(t) && synonymWords.has(t)) return 'strong';
+  if (tokens.length === 0) return 'partial';
+  const displayWords = display.split(/[^a-z0-9%/]+/);
+  const matched = tokens.filter(
+    (token) => displayWords.some((w) => wordEq(w, token)) || synonymWords.has(token),
+  ).length;
+  const coverage = displayCoverage(row.display, tokens);
+  const hasRealWord = tokenize(row.display).some((w) => w.length >= 4);
+  if (
+    matched === tokens.length ||
+    (coverage === 1 && hasRealWord) ||
+    (matched >= 2 && matched / tokens.length >= 0.75)
+  ) {
+    return 'strong';
+  }
+  return 'partial';
+}
+
+const MATCH_RANK: Record<MatchQuality, number> = { exact: 2, strong: 1, partial: 0 };
+
+/**
+ * Rank a pool and collapse a tenant row and the global row it extends into
+ * one candidate (best score and best match of the two; global display wins).
+ */
+function collapseAndRank(
+  pool: DictionaryEntry[],
+  tokens: string[],
+  text: string,
+  limit: number,
+): DictionaryCandidate[] {
+  const byCode = new Map<string, { display: string; origin: DictionaryOrigin; score: number; match: MatchQuality }>();
+  for (const row of pool) {
+    let score = scoreEntry(row, tokens, text);
+    const match = matchQuality(row, tokens, text);
+    // A label the org bound before is the strongest text signal there is.
+    if (match === 'exact' && row.code.toLowerCase() !== text.toLowerCase()) score += 4;
+    const prior = byCode.get(row.code);
+    const isGlobal = row.tenantId === null;
+    if (!prior) {
+      byCode.set(row.code, { display: row.display, origin: isGlobal ? 'global' : 'tenant', score, match });
+    } else {
+      prior.score = Math.max(prior.score, score);
+      if (MATCH_RANK[match] > MATCH_RANK[prior.match]) prior.match = match;
+      if (isGlobal) {
+        prior.display = row.display;
+        prior.origin = 'global';
+      }
+    }
+  }
+  return [...byCode.entries()]
+    .sort((a, b) => b[1].score - a[1].score)
+    .slice(0, limit)
+    .map(([code, v]) => ({ code, display: v.display, origin: v.origin, match: v.match }));
 }

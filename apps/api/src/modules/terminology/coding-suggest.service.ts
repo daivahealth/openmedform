@@ -7,42 +7,70 @@ import {
   SYSTEM_URIS,
   TerminologyService,
   type LoincCandidate,
+  type SystemAvailability,
   type TerminologySystem,
 } from './terminology.service';
+import { DictionaryService, type DictionaryIndex } from '../dictionary/dictionary.service';
+import {
+  collectFieldTargets,
+  retrievalText,
+  SYSTEMS_BY_KIND,
+  targetKey,
+  type FieldTarget,
+  type TargetSystem,
+} from './form-fields';
+
+/** A candidate tagged with the system it belongs to. */
+export interface SystemCandidate extends LoincCandidate {
+  system: TerminologySystem;
+}
 
 /** A field (or answer option) the suggestion pass considers. */
 interface SuggestTarget {
   scope: string;
   optionCode?: string;
+  /** What the model is shown: the field (English when translated) and its context. */
   label: string;
-  /** Which terminology this target's candidates came from. */
-  system: TerminologySystem;
-  candidates: LoincCandidate[];
+  section?: string;
+  kind: FieldTarget['kind'];
+  candidates: SystemCandidate[];
+}
+
+/** One item of the inline-suggestions response. */
+export interface InlineCandidates {
+  scope: string;
+  optionCode?: string;
+  candidates: SystemCandidate[];
 }
 
 /** Suggestions below this confidence are not written — reviewer-fatigue control. */
 const CONFIDENCE_FLOOR = 0.5;
-/** Candidates offered to the model per field. */
+/** Candidates offered to the model per field from its first-choice system… */
 const CANDIDATES_PER_FIELD = 6;
-/** Fields per suggestion run — one batched LLM call, bounded. */
-const MAX_TARGETS = 60;
-
-
+/** …and from its second-choice system (a yes/no box: SNOMED first, then LOINC). */
+const SECONDARY_CANDIDATES = 3;
+/** Targets per LLM call — a form is split into batches of this size. */
+const BATCH_SIZE = 40;
+/** Hard ceiling per run, so one click cannot fan out unbounded LLM calls. */
+const MAX_TARGETS = 400;
+/** Inline (no-AI) suggestions shown per field. */
+const INLINE_PER_ITEM = 3;
 
 /**
- * The retrieve-then-select suggestion pass (#135).
+ * Terminology coding for a form: inline dictionary suggestions (no AI) and the
+ * retrieve-then-select AI pass (#135, ADR-008).
  *
  * The hallucination control this whole feature hinges on: the model NEVER
- * produces a code. The local LOINC table produces candidates; the model's only
- * powers are choosing one of them per field or declining. A fabricated code is
- * structurally impossible — anything it returns that is not in the offered
- * candidate list is dropped.
+ * produces a code. Retrieval (dictionary first, then the full reference
+ * source) produces candidates; the model's only powers are choosing one of
+ * them per field or declining. A fabricated code is structurally impossible —
+ * anything it returns that is not in the offered candidate list is dropped.
  *
- * One batched call per form, not one per field: labels plus candidates for a
- * whole form fit comfortably in one prompt, and #128's economics apply.
- * Suggestions land as `source: 'ai', verified: false` for the dictionary's
- * Approve flow, and NEVER overwrite an existing binding — human work is not a
- * suggestion target.
+ * Fields are searched in the system that fits what they hold (SYSTEMS_BY_KIND):
+ * measurements in LOINC, yes/no conditions in SNOMED first, answer options in
+ * SNOMED. Non-English forms are searched with their English review
+ * translation (ADR-007). Suggestions land as `source: 'ai', verified: false`
+ * for the Approve flow, and NEVER overwrite an existing binding.
  */
 @Injectable()
 export class CodingSuggestService {
@@ -54,24 +82,22 @@ export class CodingSuggestService {
     private readonly providerRegistry: ProviderRegistry,
     private readonly aiUsage: AiUsageService,
     private readonly terminology: TerminologyService,
+    private readonly dictionary?: DictionaryService,
   ) {}
 
-  async suggestForForm(
-    tenantId: string,
-    formId: string,
-    options?: { providerName?: string; ipAddress?: string | null; userId?: string },
-  ): Promise<{ suggested: number; considered: number; skipped: string }> {
-    const systems = await this.terminology.systemsForTenant(tenantId);
+  /** Which of the two suggestion systems this tenant can search, and how fully. */
+  private gates(systems: SystemAvailability[]) {
     const loinc = systems.find((s) => s.system === 'loinc');
     const snomed = systems.find((s) => s.system === 'snomed');
-    if (!loinc?.available) {
-      throw new BadRequestException(
-        'No LOINC codes are available on this server — neither the standard dictionary ' +
-          'nor the LOINC table is loaded (see docs/features/CLINICAL-TERMINOLOGY.md). ' +
-          'Suggestions only ever choose among real codes.',
-      );
-    }
+    return {
+      loinc: loinc?.available === true,
+      snomed: snomed?.available === true,
+      snomedFull: snomed?.full === true,
+      loincFull: loinc?.full === true,
+    };
+  }
 
+  private async latestVersion(tenantId: string, formId: string) {
     const form = await this.prisma.form.findFirst({
       where: { id: formId, tenantId },
       include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
@@ -79,6 +105,79 @@ export class CodingSuggestService {
     if (!form) throw new NotFoundException(`Form ${formId} not found`);
     const latest = form.versions[0];
     if (!latest?.uiSchema) throw new BadRequestException('Form has no definition to code');
+    return latest as typeof latest & { translations?: unknown };
+  }
+
+  /**
+   * Inline suggestions for every UNCODED field and option of the latest
+   * version — the panel shows them under "Not mapped" as one-click chips. No
+   * AI: dictionary matches only (plus the full LOINC table for fields when it
+   * is loaded), and only exact/strong matches — a partial word match is a
+   * search result, not a suggestion. Read-only.
+   */
+  async candidatesForForm(tenantId: string, formId: string): Promise<{ items: InlineCandidates[] }> {
+    const latest = await this.latestVersion(tenantId, formId);
+    const gate = this.gates(await this.terminology.systemsForTenant(tenantId));
+    const targets = collectFieldTargets(latest.uiSchema, latest.dataSchema, latest.translations)
+      .filter((t) => !t.coded)
+      .slice(0, MAX_TARGETS);
+
+    const indexes: Partial<Record<TargetSystem, DictionaryIndex>> = {};
+    if (this.dictionary) {
+      if (gate.loinc) indexes.loinc = await this.dictionary.loadIndex(tenantId, 'LOINC');
+      if (gate.snomed) indexes.snomed = await this.dictionary.loadIndex(tenantId, 'SNOMED');
+    }
+    const referenceCache = new Map<string, LoincCandidate[]>();
+
+    const items: InlineCandidates[] = [];
+    for (const target of targets) {
+      const text = retrievalText(target);
+      const found: SystemCandidate[] = [];
+      for (const system of SYSTEMS_BY_KIND[target.kind]) {
+        const index = indexes[system];
+        if (!index) continue;
+        for (const c of index.search(text, INLINE_PER_ITEM)) {
+          if (c.match !== 'partial') found.push({ ...c, system });
+        }
+      }
+      // The long tail: the full LOINC table, for fields the dictionary missed.
+      if (found.length === 0 && gate.loincFull && target.kind !== 'option' && SYSTEMS_BY_KIND[target.kind].includes('loinc')) {
+        const key = text.toLowerCase();
+        let reference = referenceCache.get(key);
+        if (!reference) {
+          reference = (await this.terminology.searchMerged(tenantId, 'loinc', text, INLINE_PER_ITEM)).filter(
+            (c) => c.origin === 'reference',
+          );
+          referenceCache.set(key, reference);
+        }
+        for (const c of reference) if (c.match !== 'partial') found.push({ ...c, system: 'loinc' });
+      }
+      if (found.length > 0) {
+        items.push({
+          scope: target.scope,
+          ...(target.optionCode !== undefined ? { optionCode: target.optionCode } : {}),
+          candidates: rankInline(found).slice(0, INLINE_PER_ITEM),
+        });
+      }
+    }
+    return { items };
+  }
+
+  async suggestForForm(
+    tenantId: string,
+    formId: string,
+    options?: { providerName?: string; ipAddress?: string | null; userId?: string; scope?: string },
+  ): Promise<{ suggested: number; considered: number; skipped: string; truncated?: number }> {
+    const gate = this.gates(await this.terminology.systemsForTenant(tenantId));
+    if (!gate.loinc && !gate.snomed) {
+      throw new BadRequestException(
+        'No LOINC or SNOMED CT codes are available on this server — neither the standard dictionary ' +
+          'nor the LOINC table is loaded (see docs/features/CLINICAL-TERMINOLOGY.md). ' +
+          'Suggestions only ever choose among real codes.',
+      );
+    }
+
+    const latest = await this.latestVersion(tenantId, formId);
 
     const providerSet = await this.providerRegistry.getProvidersForTenant(tenantId);
     const baseProvider = this.providerRegistry.getProvider(providerSet, options?.providerName);
@@ -90,21 +189,21 @@ export class CodingSuggestService {
       formId,
     });
 
-    // Uncoded fields only — human and prior-AI work is never overwritten.
-    // Fields get LOINC candidates; enum ANSWER OPTIONS are qualitative
-    // concepts, so they get SNOMED — but only when the tenant's licensing
-    // gate is open (#136).
+    // Uncoded items only — human and prior-AI work is never overwritten.
     // Candidates come dictionary-first (ADR-008), so the same label converges
     // on the same standard code across forms and tenants.
-    const snomedOk = snomed?.available === true;
-    const snomedFull = snomed?.full === true;
     const uiSchema = structuredClone(latest.uiSchema) as Record<string, unknown>;
-    const { targets, uncodedFields } = await this.collectTargets(
+    const { targets, uncodedFields, truncated } = await this.collectTargets(
       tenantId,
       uiSchema,
       latest.dataSchema,
-      { snomedOk, snomedFull },
+      latest.translations,
+      gate,
+      options?.scope,
     );
+    if (options?.scope && uncodedFields === 0 && targets.length === 0) {
+      return { suggested: 0, considered: 0, skipped: 'this field and its answers already have codes' };
+    }
     if (targets.length === 0) {
       // Two opposite situations used to share one message. "Everything is
       // mapped" means the user is done; "nothing matched" means a data gap
@@ -121,18 +220,26 @@ export class CodingSuggestService {
       };
     }
 
-    const selections = await this.selectAmongCandidates(provider, targets);
+    // Batches keep each prompt bounded; a large form is no longer silently cut.
+    const selections = new Map<string, { code: string; system?: string; confidence: number }>();
+    for (let i = 0; i < targets.length; i += BATCH_SIZE) {
+      const batch = await this.selectAmongCandidates(provider, targets.slice(i, i + BATCH_SIZE));
+      for (const [k, v] of batch) selections.set(k, v);
+    }
 
     let suggested = 0;
     for (const target of targets) {
       const choice = selections.get(targetKey(target));
       if (!choice || choice.confidence < CONFIDENCE_FLOOR) continue;
       // Structural guarantee: the choice must be one of the offered candidates.
-      const candidate = target.candidates.find((c) => c.code === choice.code);
+      const candidate =
+        target.candidates.find(
+          (c) => c.code === choice.code && (!choice.system || choice.system === c.system),
+        ) ?? target.candidates.find((c) => c.code === choice.code);
       if (!candidate) continue;
 
       this.writeCoding(uiSchema, target, {
-        system: SYSTEM_URIS[target.system],
+        system: SYSTEM_URIS[candidate.system],
         code: candidate.code,
         display: candidate.display,
         source: 'ai',
@@ -161,90 +268,74 @@ export class CodingSuggestService {
         action: 'form.coding.suggest',
         resourceType: 'form_version',
         resourceId: latest.id,
-        details: { formId, suggested, considered: targets.length },
+        details: {
+          formId,
+          suggested,
+          considered: targets.length,
+          ...(options?.scope ? { scope: options.scope } : {}),
+        },
       });
     }
 
-    return { suggested, considered: targets.length, skipped: '' };
+    return {
+      suggested,
+      considered: targets.length,
+      skipped: '',
+      ...(truncated > 0 ? { truncated } : {}),
+    };
   }
 
   /**
    * Every uncoded field/option with at least one candidate, plus how many
    * uncoded fields were seen at all — the difference between "all done" and
-   * "nothing matched" in the caller's skip message.
+   * "nothing matched" in the caller's skip message. `onlyScope` narrows the
+   * pass to one field and its answer options (the per-row sparkle button).
    */
   private async collectTargets(
     tenantId: string,
     uiSchema: Record<string, unknown>,
     dataSchema: unknown,
-    { snomedOk, snomedFull }: { snomedOk: boolean; snomedFull: boolean },
-  ): Promise<{ targets: SuggestTarget[]; uncodedFields: number }> {
+    translations: unknown,
+    gate: { loinc: boolean; snomed: boolean; snomedFull: boolean },
+    onlyScope?: string,
+  ): Promise<{ targets: SuggestTarget[]; uncodedFields: number; truncated: number }> {
+    const all = collectFieldTargets(uiSchema, dataSchema, translations).filter(
+      (t) => !t.coded && (!onlyScope || t.scope === onlyScope),
+    );
+    const uncodedFields = all.filter((t) => t.optionCode === undefined).length;
+    const truncated = Math.max(0, all.length - MAX_TARGETS);
     const targets: SuggestTarget[] = [];
-    let uncodedFields = 0;
 
-    const visit = async (node: unknown): Promise<void> => {
-      if (!node || typeof node !== 'object' || Array.isArray(node)) {
-        if (Array.isArray(node)) for (const child of node) await visit(child);
-        return;
+    for (const item of all.slice(0, MAX_TARGETS)) {
+      const text = retrievalText(item);
+      const systems = SYSTEMS_BY_KIND[item.kind].filter((s) => (s === 'loinc' ? gate.loinc : gate.snomed));
+      const candidates: SystemCandidate[] = [];
+      for (const [i, system] of systems.entries()) {
+        const found = await this.terminology.searchMerged(
+          tenantId,
+          system,
+          text,
+          i === 0 ? CANDIDATES_PER_FIELD : SECONDARY_CANDIDATES,
+          system === 'snomed' ? { snomedFull: gate.snomedFull } : {},
+        );
+        for (const c of found) candidates.push({ ...c, system });
       }
-      const el = node as Record<string, unknown>;
-      const omf = ((el.options as Record<string, unknown>)?.omf ?? {}) as Record<string, unknown>;
-
-      if (el.type === 'Control' && typeof el.scope === 'string' && targets.length < MAX_TARGETS) {
-        // Same resolution order as form-core's collectCodedItems (the
-        // dictionary panel): explicit UI label, then the dataSchema title,
-        // then the property key. AI-generated forms carry their human titles
-        // only in the dataSchema, so searching the raw key ("heartRate")
-        // found nothing and the whole pass silently skipped (#156).
-        const label =
-          (typeof el.label === 'string' && el.label) ||
-          schemaTitleAt(dataSchema, el.scope) ||
-          lastSegment(el.scope);
-        const hasCoding = Array.isArray(omf.coding) && omf.coding.length > 0;
-        if (!hasCoding && label) {
-          uncodedFields += 1;
-          const candidates = await this.terminology.searchMerged(
-            tenantId,
-            'loinc',
-            label,
-            CANDIDATES_PER_FIELD,
-          );
-          if (candidates.length > 0)
-            targets.push({ scope: el.scope, label, system: 'loinc', candidates });
-        }
-
-        if (snomedOk) {
-          const optionCoding = (omf.optionCoding ?? {}) as Record<string, unknown>;
-          for (const option of enumOptionsOf(dataSchema, el.scope, omf)) {
-            if (targets.length >= MAX_TARGETS) break;
-            const bound = Array.isArray(optionCoding[option.code]) &&
-              (optionCoding[option.code] as unknown[]).length > 0;
-            if (bound) continue;
-            const candidates = await this.terminology.searchMerged(
-              tenantId,
-              'snomed',
-              option.label,
-              CANDIDATES_PER_FIELD,
-              { snomedFull },
-            );
-            if (candidates.length > 0) {
-              targets.push({
-                scope: el.scope,
-                optionCode: option.code,
-                label: `${label}: ${option.label}`,
-                system: 'snomed',
-                candidates,
-              });
-            }
-          }
-        }
-      }
-
-      if (Array.isArray(el.elements)) for (const child of el.elements) await visit(child);
-    };
-
-    await visit((uiSchema.layout ?? uiSchema) as Record<string, unknown>);
-    return { targets, uncodedFields };
+      if (candidates.length === 0) continue;
+      targets.push({
+        scope: item.scope,
+        ...(item.optionCode !== undefined ? { optionCode: item.optionCode } : {}),
+        label:
+          item.optionCode !== undefined
+            ? `${item.fieldLabel ?? ''}: ${text}`
+            : item.english
+              ? `${item.english} (original: ${item.label})`
+              : item.label,
+        ...(item.section ? { section: item.section } : {}),
+        kind: item.kind,
+        candidates,
+      });
+    }
+    return { targets, uncodedFields, truncated };
   }
 
   /**
@@ -254,13 +345,17 @@ export class CodingSuggestService {
   private async selectAmongCandidates(
     provider: { generate(p: string, s: string, o?: object): Promise<string> },
     targets: SuggestTarget[],
-  ): Promise<Map<string, { code: string; confidence: number }>> {
+  ): Promise<Map<string, { code: string; system?: string; confidence: number }>> {
     const systemPrompt =
       'You map clinical form fields and answer options to standard terminology codes. For EVERY item you are shown, choose the single best ' +
       'candidate FROM ITS OWN CANDIDATE LIST, or null if none of the candidates genuinely means what the ' +
-      'field asks. You cannot propose codes that are not listed. Be conservative: a wrong code on clinical ' +
-      'data is worse than none — prefer null over a stretch. Respond with JSON only: ' +
-      '{"selections":[{"key":"<key>","code":"<code or null>","confidence":<0..1>}]}';
+      'field asks. You cannot propose codes that are not listed. Candidates may come from LOINC (an ' +
+      'observation or question: what is measured or asked) and SNOMED CT (a condition, finding or answer ' +
+      'concept): pick the system that matches what the field records — a measurement is LOINC, a yes/no ' +
+      'about a condition is the SNOMED condition, an answer option is a SNOMED answer concept. Use the ' +
+      'section and field type as context. Be conservative: a wrong code on clinical data is worse than ' +
+      'none — prefer null over a stretch. Respond with JSON only: ' +
+      '{"selections":[{"key":"<key>","system":"<LOINC|SNOMED>","code":"<code or null>","confidence":<0..1>}]}';
 
     // "json" must appear in the user message too — OpenAI's json_object mode
     // rejects the request otherwise (the same quirk as issue #99).
@@ -271,7 +366,14 @@ export class CodingSuggestService {
         targets.map((t) => ({
           key: targetKey(t),
           fieldLabel: t.label,
-          candidates: t.candidates.map((c) => ({ code: c.code, name: c.display })),
+          ...(t.section ? { section: t.section } : {}),
+          fieldType: t.kind,
+          candidates: t.candidates.map((c) => ({
+            system: c.system === 'snomed' ? 'SNOMED' : c.system.toUpperCase(),
+            code: c.code,
+            name: c.display,
+            ...(c.origin === 'global' || c.origin === 'tenant' ? { standard: true } : {}),
+          })),
         })),
         null,
         1,
@@ -292,15 +394,22 @@ export class CodingSuggestService {
       );
     }
 
-    const out = new Map<string, { code: string; confidence: number }>();
+    const out = new Map<string, { code: string; system?: string; confidence: number }>();
     try {
       const parsed = JSON.parse(raw.replace(/```(?:json)?/gi, '').trim()) as {
-        selections?: Array<{ key?: unknown; code?: unknown; confidence?: unknown }>;
+        selections?: Array<{ key?: unknown; code?: unknown; system?: unknown; confidence?: unknown }>;
       };
       for (const s of parsed.selections ?? []) {
         if (typeof s.key === 'string' && typeof s.code === 'string' && s.code) {
+          const system =
+            typeof s.system === 'string'
+              ? ({ LOINC: 'loinc', SNOMED: 'snomed', 'SNOMED CT': 'snomed', ICD10: 'icd10' } as Record<string, string>)[
+                  s.system.toUpperCase()
+                ]
+              : undefined;
           out.set(s.key, {
             code: s.code,
+            ...(system ? { system } : {}),
             confidence: typeof s.confidence === 'number' ? s.confidence : 0,
           });
         }
@@ -343,63 +452,30 @@ export class CodingSuggestService {
   }
 }
 
-function targetKey(t: { scope: string; optionCode?: string }): string {
-  return t.optionCode ? `${t.scope}::${t.optionCode}` : t.scope;
-}
+const MATCH_ORDER = { exact: 0, strong: 1, partial: 2 } as const;
 
-function lastSegment(scope: string): string {
-  return scope.split('/').pop() ?? '';
-}
-
-interface SchemaNode {
-  title?: string;
-  properties?: Record<string, unknown>;
-  items?: unknown;
-  enum?: unknown[];
-  oneOf?: Array<{ const?: unknown; title?: string }>;
-}
-
-/** The dataSchema node a control scope points at, or undefined. */
-function schemaNodeAt(dataSchema: unknown, scope: string): SchemaNode | undefined {
-  let node = dataSchema as SchemaNode | undefined;
-  if (!node || !scope.startsWith('#/')) return undefined;
-  for (const segment of scope.slice(2).split('/')) {
-    if (!node) return undefined;
-    if (segment === 'properties') continue;
-    if (segment === 'items') {
-      node = node.items as SchemaNode;
-      continue;
-    }
-    node = (node.properties as Record<string, SchemaNode> | undefined)?.[segment];
-  }
-  return node;
-}
-
-/** The dataSchema title of a control's field, or '' when it has none. */
-function schemaTitleAt(dataSchema: unknown, scope: string): string {
-  const title = schemaNodeAt(dataSchema, scope)?.title;
-  return typeof title === 'string' ? title : '';
-}
-
-/** The enum options of a control, label-resolved: oneOf titles > optionLabels > code. */
-function enumOptionsOf(
-  dataSchema: unknown,
-  scope: string,
-  omf: Record<string, unknown>,
-): Array<{ code: string; label: string }> {
-  const node = schemaNodeAt(dataSchema, scope);
-  if (!node) return [];
-
-  const labels = (omf.optionLabels ?? {}) as Record<string, string>;
-  if (Array.isArray(node.oneOf) && node.oneOf.length > 0) {
-    return node.oneOf
-      .filter((o) => typeof o?.const === 'string' || typeof o?.const === 'number')
-      .map((o) => ({ code: String(o.const), label: o.title || labels[String(o.const)] || String(o.const) }));
-  }
-  if (Array.isArray(node.enum)) {
-    return node.enum
-      .filter((v) => typeof v === 'string' || typeof v === 'number')
-      .map((v) => ({ code: String(v), label: labels[String(v)] || String(v) }));
-  }
-  return [];
+/**
+ * Exact before strong, the standard dictionary before the long tail; stable
+ * otherwise. When something matches exactly, the near-misses are noise ("No"
+ * is "No", not "No known allergy") and are dropped.
+ */
+function rankInline(found: SystemCandidate[]): SystemCandidate[] {
+  const seen = new Set<string>();
+  const hasExact = found.some((c) => c.match === 'exact');
+  return found
+    .filter((c) => !hasExact || c.match === 'exact')
+    .map((c, i) => ({ c, i }))
+    .sort(
+      (a, b) =>
+        MATCH_ORDER[a.c.match ?? 'partial'] - MATCH_ORDER[b.c.match ?? 'partial'] ||
+        Number(a.c.origin === 'reference') - Number(b.c.origin === 'reference') ||
+        a.i - b.i,
+    )
+    .map(({ c }) => c)
+    .filter((c) => {
+      const k = `${c.system}|${c.code}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
 }

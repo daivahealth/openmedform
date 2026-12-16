@@ -149,7 +149,7 @@ clinical operation, and is recorded after the primary write commits.
 - Designer: `form.designer.refine`, `form.translation.generate`,
   `form.translation.update`
 - Conversion: `ai.convert`, `ai.convert.failed`, `ai.convert.accept`
-- Data dictionary: `dictionary.entry.create`, `dictionary.entry.update`, `dictionary.entry.retire`, `dictionary.entry.restore` (resource `dictionary_entry`; `details.scope` is `global` or `tenant`)
+- Data dictionary: `dictionary.entry.create`, `dictionary.entry.update`, `dictionary.entry.retire`, `dictionary.entry.restore` (resource `dictionary_entry`; `details.scope` is `global` or `tenant`); `dictionary.entry.learn` when a verified form binding adds the field's label as an organization synonym (tenant rows only; only when the acting user's role may edit the organization's dictionary)
 
 AI translation runs record `provider`, `model`, `inputTokens` and `outputTokens`
 in `details` — on `form.translation.generate`, and as `reviewTranslation` on
