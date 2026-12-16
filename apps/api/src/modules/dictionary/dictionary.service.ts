@@ -483,12 +483,17 @@ function scoreEntry(
   if (row.code.toLowerCase() === text.toLowerCase()) return 1000;
   const display = row.display.toLowerCase();
   const synonyms = (row.synonyms ?? '').toLowerCase();
+  const synonymWords = new Set(synonyms.split(/[^a-z0-9%/]+/));
   let score = 0;
   for (const token of tokens) {
     if (display.includes(token)) score += 3;
     else {
       const idx = synonyms.indexOf(token);
-      if (idx >= 0) score += 1 + 0.9 * (1 - idx / Math.max(synonyms.length, 1));
+      if (idx >= 0) {
+        score += 1 + 0.9 * (1 - idx / Math.max(synonyms.length, 1));
+        // "Hb" IS haemoglobin's abbreviation; inside "HbS" it is a different test.
+        if (synonymWords.has(token)) score += 0.5;
+      }
     }
   }
   // A display that IS the query ("Yes", "Heart rate") is the best text hit.

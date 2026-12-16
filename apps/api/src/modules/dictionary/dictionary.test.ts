@@ -280,6 +280,14 @@ describe('DictionaryService — tenant extension', () => {
 });
 
 describe('DictionaryService.searchCandidates — ranking', () => {
+  it('a whole-word synonym beats the same letters inside another abbreviation', async () => {
+    const { svc } = harness([
+      row({ id: 'hbs', system: 'LOINC', code: '4621-9', display: 'Hemoglobin S [Presence] in Blood', synonyms: 'HbS sickle' }),
+      row({ id: 'hb', system: 'LOINC', code: '718-7', display: 'Hemoglobin [Mass/volume] in Blood', synonyms: 'Hb Hgb' }),
+    ]);
+    expect((await svc.searchCandidates(TENANT_A, 'LOINC', 'Hb'))[0].code).toBe('718-7');
+  });
+
   it('an exact code wins, then a display match beats a synonym match', async () => {
     const { svc } = harness(SEED);
     expect((await svc.searchCandidates(TENANT_A, 'SNOMED', '38341003'))[0].code).toBe('38341003');
