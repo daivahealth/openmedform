@@ -1,5 +1,13 @@
 # @openmedform/form-print-engine
 
+## 0.5.3
+
+### Patch Changes
+
+- Updated dependencies [9961282]
+  - @openmedform/form-core@1.13.0
+  - @openmedform/form-schema-types@1.13.0
+
 ## 0.5.2
 
 ### Patch Changes

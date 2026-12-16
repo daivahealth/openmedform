@@ -1,5 +1,14 @@
 # @openmedform/angular-form-renderer
 
+## 1.11.2
+
+### Patch Changes
+
+- Updated dependencies [9961282]
+  - @openmedform/form-core@1.13.0
+  - @openmedform/form-schema-types@1.13.0
+  - @openmedform/form-design-tokens@1.13.0
+
 ## 1.11.1
 
 ### Patch Changes
