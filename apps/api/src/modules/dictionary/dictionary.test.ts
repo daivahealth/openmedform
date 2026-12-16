@@ -297,6 +297,11 @@ describe('DictionaryService.searchCandidates — ranking', () => {
     expect(obesity[0]).toMatchObject({ code: '414916001', match: 'strong' });
     // "over" is not "Overweight".
     expect(obesity.find((c) => c.code === '238131007')?.match ?? 'partial').toBe('partial');
+    const { svc: loinc } = harness([row({ id: 'age', system: 'LOINC', code: '30525-0', display: 'Age' })]);
+    expect((await loinc.searchCandidates(TENANT_A, 'LOINC', 'Age over 60'))[0]).toMatchObject({
+      code: '30525-0',
+      match: 'strong',
+    });
   });
 
   it('ranks the condition above its family/past-history concepts, unless history is asked for', async () => {

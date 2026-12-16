@@ -757,7 +757,8 @@ export function matchQuality(
     (token) => displayWords.some((w) => wordEq(w, token)) || synonymWords.has(token),
   ).length;
   const coverage = displayCoverage(row.display, tokens);
-  const hasRealWord = tokenize(row.display).some((w) => w.length >= 4);
+  // At least one real word ("Age", "Pain"), not a bare number or unit.
+  const hasRealWord = tokenize(row.display).some((w) => w.length >= 3 && /[a-z]/.test(w));
   if (
     matched === tokens.length ||
     (coverage === 1 && hasRealWord) ||

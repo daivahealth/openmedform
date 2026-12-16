@@ -74,9 +74,10 @@ the same code.
 To add standard codes, a super admin can use the page, or a developer can extend the JSON and
 generate a **new** migration:
 
-    cd apps/api && npx tsx scripts/build-dictionary-seed.ts loinc <timestamp>_dictionary_loinc_more
+    cd apps/api && npx tsx scripts/build-dictionary-seed.ts loinc <timestamp>_dictionary_loinc_more --only <code>,<code>
 
-Never edit an applied migration. The inserts are idempotent and never overwrite an existing row.
+`--only` writes just the new codes into the migration (the whole JSON is still validated). Never
+edit an applied migration. The inserts are idempotent and never overwrite an existing row.
 
 ## The Dictionary panel
 
