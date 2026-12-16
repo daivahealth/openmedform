@@ -12,6 +12,7 @@ import {
   Globe,
   Coins,
   ClipboardList,
+  BookMarked,
   PanelLeftClose,
   PanelLeftOpen,
 } from 'lucide-react';
@@ -31,6 +32,7 @@ const baseNavItems: NavItem[] = [
   { href: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { href: '/forms', label: 'Forms', icon: FileText },
   { href: '/submissions', label: 'Records', icon: Inbox },
+  { href: '/dictionary', label: 'Dictionary', icon: BookMarked },
   { href: '/settings', label: 'AI Settings', icon: Settings },
 ];
 

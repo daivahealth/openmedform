@@ -39,6 +39,45 @@ series; an unbound field falls back to its data path and loses its history the
 moment it moves. See [ADR-005](../ADR/005-observation-history.md) and the
 `omf.history` / `omf.unit` keys in [Form Builder](FORM-BUILDER.md).
 
+## The standard data dictionary (ADR-008)
+
+The **data dictionary** is the set of preferred codes forms should bind to, so the same question
+carries the same code in every form and for every customer. See
+[ADR-008](../ADR/008-standard-data-dictionary.md) for the reasoning.
+
+- **Standard (global) entries.** About 1,000 LOINC codes and about 1,000 SNOMED CT concepts,
+  curated and checked as active against a FHIR terminology server. Every organization can read
+  them; only super admins can change them. They are seeded by data migrations generated from
+  `apps/api/prisma/dictionary/{loinc,snomed}.json`.
+- **Organization entries.** An organization's own codes, visible only to that organization. They
+  can be LOINC, SNOMED CT or ICD-10 codes, codes from a **Local** code system (the organization's
+  own codes under its own system URI), or extra synonyms on a standard code. An entry on a code that
+  is already standard keeps the standard display and only adds synonyms. Tenant admins and form
+  designers add, edit and retire them.
+- **Retire, don't delete.** A retired entry leaves search and suggestions but stays listed under
+  "Retired", because forms may still be bound to it.
+- **Validation.** LOINC codes must have a valid check digit. SNOMED CT ids must have a valid
+  Verhoeff check digit and be concept ids. ICD-10 codes must match the ICD-10 pattern. When a
+  LOINC or ICD-10 code is in the loaded table, its display is filled in automatically.
+
+The **Dictionary** page (`/dictionary` in the sidebar) lets anyone browse and search the dictionary
+by system, source (standard / organization), category and status, with code counts per system.
+Editors get **Add code**, which can look a code up by name, plus edit and retire.
+
+**How it shapes coding.** Code search in the form designer and the AI **Suggest codes** pass both
+offer dictionary entries first — the organization's, then the standard ones — and then the full
+reference source (the LOINC/ICD-10 tables, or the SNOMED terminology server when licensed). The
+search results mark each hit as **Standard** or **Org**. The AI can still only choose among the
+codes it is offered, so offering the standard code first is what makes the same label end up with
+the same code.
+
+To add standard codes, a super admin can use the page, or a developer can extend the JSON and
+generate a **new** migration:
+
+    cd apps/api && npx tsx scripts/build-dictionary-seed.ts loinc <timestamp>_dictionary_loinc_more
+
+Never edit an applied migration. The inserts are idempotent and never overwrite an existing row.
+
 ## The Dictionary panel
 
 On the form preview page, the side panel has two tabs: **Refine with AI** and
@@ -56,11 +95,12 @@ shows), grouped by section, with per-option rows under enum controls:
   with an override, and a **Unit** box (UCUM) for numeric fields. An amber warning marks a field whose
   previous values are on but whose binding is not verified — its history breaks the next time the
   field is renamed or moved. See [ADR-006](../ADR/006-section-level-history.md).
-- **Add code** — manual binding. For LOINC, a search box offers real codes
-  from the loaded table (name, synonym, or exact-code lookup); picking one
+- **Add code** — manual binding. A search box offers real codes — the data
+  dictionary's first (badged **Standard** / **Org**), then the loaded table or
+  the terminology server (name, synonym, or exact-code lookup); picking one
   fills code + display. Stored as `source: 'human', verified: true`.
 - **Suggest codes** — the retrieve-then-select AI pass (#135): for every
-  uncoded field, the local LOINC table produces candidates and the model may
+  uncoded field, the data dictionary and then the local LOINC table produce candidates and the model may
   only choose among them or decline — it can never invent a code; anything it
   returns that was not offered is dropped. Candidate search uses the same
   label the panel displays (UI label, else the dataSchema `title`, else the
@@ -132,15 +172,32 @@ SNOMED CT is member-country licensed, so it is DOUBLY gated, server-side:
    member country — the national license is free). Without it, SNOMED search
    and suggestions refuse for that tenant and the dictionary shows why.
 
-`GET /api/terminology/systems` reports each system's availability + reason;
-the dictionary's search UI reflects it verbatim.
+**The curated dictionary is not gated.** The standard SNOMED CT rows in the data dictionary contain
+only concept ids and US-English preferred terms from the International Edition. That is Global
+Patient Set (GPS) content, which SNOMED International lets every country store and display. So every
+organization can search those rows and get suggestions from them, while the full terminology server
+stays behind the two gates above. If an organization has curated rows but no server, the systems
+report shows SNOMED as available with `full: false`, and the reason says "Standard dictionary only".
+
+**Licensing notes for deployers.** SNOMED CT® is a registered trademark of SNOMED International.
+The curated rows come from GPS content, © SNOMED International. SNOMED International asks GPS users
+to register their use and has described the GPS licence differently over time (CC BY 4.0; in 2026,
+CC BY-ND 4.0), so confirm the current terms for your deployment. The SNOMED seed is its own migration
+(`*_dictionary_snomed_seed`) so it can be withheld without affecting anything else. A deployment in a
+SNOMED member country (India among them) may use the full national release on a terminology server
+under its national licence.
+
+`GET /api/terminology/systems` reports, for each system, whether it is available and why not; how
+many dictionary entries it has (`dictionary`); and whether the full source is searchable (`full`).
+The search UI shows the reason exactly as the server gives it.
 
 ## What the suggestion pass codes with what
 
 - **Fields** (questions) get **LOINC** candidates — observations, vitals,
   scores are LOINC's home turf.
 - **Enum answer options** get **SNOMED** candidates (qualitative concepts) —
-  only when the tenant's SNOMED gate is open. Option suggestions write
+  from the curated dictionary for every tenant, plus the terminology server
+  when the tenant's SNOMED gate is open. Option suggestions write
   `optionCoding[<code>]` and appear nested in the dictionary like any other
   option binding.
 - **ICD-10** is manual-search only for now: diagnosis-shaped fields are a

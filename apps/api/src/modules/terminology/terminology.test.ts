@@ -3,6 +3,16 @@ import { describe, expect, it, vi } from 'vitest';
 import { TerminologyService } from './terminology.service';
 import { CodingSuggestService } from './coding-suggest.service';
 
+/** An empty standard dictionary (ADR-008) — these tests exercise the reference path. */
+function emptyDictionary() {
+  const zero = { global: 0, tenant: 0 };
+  return {
+    summary: vi.fn().mockResolvedValue({ LOINC: zero, SNOMED: zero, ICD10: zero, LOCAL: zero }),
+    searchCandidates: vi.fn().mockResolvedValue([]),
+  };
+}
+
+
 const TENANT = '20000000-0000-0000-0000-000000000002';
 const FORM_ID = '30000000-0000-0000-0000-000000000003';
 
@@ -49,7 +59,7 @@ function terminologyHarness(rows = LOINC_ROWS) {
     },
   };
   const config = { get: vi.fn().mockReturnValue(undefined) };
-  return { svc: new TerminologyService(prisma as never, config as never), prisma };
+  return { svc: new TerminologyService(prisma as never, config as never, emptyDictionary() as never), prisma };
 }
 
 describe('TerminologyService.searchLoinc', () => {
@@ -178,7 +188,7 @@ function suggestHarness(options?: {
     findUnique: vi.fn().mockResolvedValue({ settings: {} }),
   };
   const config = { get: vi.fn().mockReturnValue(undefined) };
-  const terminology = new TerminologyService(prisma as never, config as never);
+  const terminology = new TerminologyService(prisma as never, config as never, emptyDictionary() as never);
 
   const svc = new CodingSuggestService(
     prisma as never,

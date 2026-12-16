@@ -125,11 +125,16 @@ cross-site-cookie problem rather than a one-line change.
 ## Roles
 | Role | Permissions |
 |------|------------|
-| SUPER_ADMIN | All operations across all tenants; platform analytics (`/api/admin/*`); global AI provider configuration |
-| TENANT_ADMIN | Manage users, forms, submissions, and tenant AI providers |
-| FORM_DESIGNER | Create/edit/publish forms, view submissions, and manage tenant AI providers |
+| SUPER_ADMIN | All operations across all tenants; platform analytics (`/api/admin/*`); global AI provider configuration; manages the **global** data dictionary |
+| TENANT_ADMIN | Manage users, forms, submissions, tenant AI providers, and the tenant's data-dictionary entries |
+| FORM_DESIGNER | Create/edit/publish forms, view submissions, manage tenant AI providers and the tenant's data-dictionary entries |
 | CLINICIAN | Fill forms, view own submissions, and manage tenant AI providers |
 | VIEWER | Read-only access to forms and submissions; manage tenant AI providers |
+
+Data dictionary ([ADR-008](../ADR/008-standard-data-dictionary.md)): every role can read
+the global entries and its own tenant's; no tenant sees another tenant's entries — they read as 404.
+Writes to global entries are refused for anyone except SUPER_ADMIN; this is checked per row in the
+service, because the same endpoints serve both scopes.
 
 ## Audit Logging
 A central `AuditService` writes to the `audit_log` table (this closed issue #1 —
@@ -144,6 +149,7 @@ clinical operation, and is recorded after the primary write commits.
 - Designer: `form.designer.refine`, `form.translation.generate`,
   `form.translation.update`
 - Conversion: `ai.convert`, `ai.convert.failed`, `ai.convert.accept`
+- Data dictionary: `dictionary.entry.create`, `dictionary.entry.update`, `dictionary.entry.retire`, `dictionary.entry.restore` (resource `dictionary_entry`; `details.scope` is `global` or `tenant`)
 
 AI translation runs record `provider`, `model`, `inputTokens` and `outputTokens`
 in `details` — on `form.translation.generate`, and as `reviewTranslation` on

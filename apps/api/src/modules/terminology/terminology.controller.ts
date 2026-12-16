@@ -37,8 +37,9 @@ export class TerminologyController {
 
   /**
    * Dictionary search box: top candidates for what the user typed, in the
-   * chosen system. LOINC/ICD-10 search local tables; SNOMED proxies the
-   * configured FHIR terminology server and is tenant-gated.
+   * chosen system. Standard-dictionary entries (tenant, then global) come
+   * first, tagged `origin`; then LOINC/ICD-10 local tables, or for SNOMED the
+   * configured FHIR terminology server when the tenant is licensed.
    */
   @Get('terminology/search')
   async search(
@@ -53,16 +54,22 @@ export class TerminologyController {
     if (query.length > 200) throw new BadRequestException('query too long');
     if (query.length < 2) return { candidates: [] };
 
-    if (system === 'snomed') {
-      if (!(await this.terminology.snomedAvailable(user.tenantId))) {
-        throw new BadRequestException(
-          'SNOMED CT is not available for this organization (licensing/configuration).',
-        );
-      }
-      return { candidates: await this.terminology.searchSnomed(query) };
+    // Dictionary first (ADR-008), then the full source. SNOMED: the curated
+    // dictionary is open to every tenant; the terminology server only when
+    // the tenant's licensing gate is open — enforced in searchMerged.
+    if (system === 'snomed' && !(await this.terminology.snomedAvailable(user.tenantId))) {
+      throw new BadRequestException(
+        'SNOMED CT is not available for this organization (licensing/configuration).',
+      );
     }
-    if (system === 'icd10') return { candidates: await this.terminology.searchIcd10(query) };
-    return { candidates: await this.terminology.searchLoinc(query) };
+    return {
+      candidates: await this.terminology.searchMerged(
+        user.tenantId,
+        system as TerminologySystem,
+        query,
+        10,
+      ),
+    };
   }
 
   /**

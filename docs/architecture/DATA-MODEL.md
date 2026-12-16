@@ -174,6 +174,31 @@ Bounded read: the panel loads the newest 400 rows.
 (Successor to the Form.io builder's table of the same name, dropped in
 migration 20260801190000 with the engine — see ADR-004.)
 
+### dictionary_entry
+The standard data dictionary ([ADR-008](../ADR/008-standard-data-dictionary.md)): the preferred
+codes forms bind to. `tenant_id` NULL marks a **global** entry, which every tenant can read and only
+SUPER_ADMIN can write; global LOINC and SNOMED CT rows are seeded by data migrations. `tenant_id` set
+marks a tenant's own entry, which no other tenant can see. Entries are retired, never deleted.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| id | UUID PK | |
+| tenant_id | UUID FK → tenant, nullable | NULL = global; cascade on tenant delete |
+| system | dictionary_system_enum | LOINC \| SNOMED \| ICD10 \| LOCAL |
+| system_uri | VARCHAR(255) | LOCAL only — the customer's code system URI |
+| code | VARCHAR(100) | shape-validated per system |
+| display | VARCHAR(500) | global display wins for a tenant row on a global code |
+| synonyms | TEXT | search aids, never displayed |
+| category | VARCHAR(100) | LOINC grouping or SNOMED semantic tag |
+| status | dictionary_status_enum | ACTIVE \| RETIRED |
+| notes | TEXT | |
+| created_by, updated_by | UUID | log-style scalars; NULL on seeded rows |
+| created_at, updated_at | TIMESTAMP | |
+
+Unique on (tenant_id, system, system_uri, code) **NULLS NOT DISTINCT** (PostgreSQL 15+), so the
+same global code cannot be inserted twice. Separate from the full reference tables `loinc_code` and
+`icd10_code`, which the dictionary is searched ahead of.
+
 ### audit_log
 Now actively written (closes issue #1) by `AuditService` on form create/publish/
 delete, submission complete/sign, and authentication (`auth.register`,

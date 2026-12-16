@@ -57,6 +57,7 @@ export const privateRoutes = [
   '/dashboard',
   '/forms',
   '/submissions',
+  '/dictionary',
   '/settings',
   '/admin',
   '/fill',
