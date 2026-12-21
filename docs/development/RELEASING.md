@@ -78,9 +78,13 @@ Nothing is published until the "Version Packages" PR is merged.
 
 ## One-time repository setup
 
-1. **`NPM_TOKEN` secret** — create an npm **automation** token with publish rights to the
-   `@openmedform` org (npmjs.com → Access Tokens → Generate → Automation). Add it as a repository
-   secret named `NPM_TOKEN` (Settings → Secrets and variables → Actions).
+1. **npm trusted publishing** — CI publishes with GitHub's OIDC token, not a stored npm token. npm
+   now rejects long-lived publish tokens that don't bypass 2FA, so the old `NPM_TOKEN` secret no
+   longer works and is not used. For **each** of the six publishable packages, on npmjs.com open the
+   package → Settings → **Trusted Publisher** → GitHub Actions, and enter organization `daivahealth`,
+   repository `openmedform`, workflow filename `release.yml` (no environment). The workflow upgrades
+   npm to ≥ 11.5.1, which trusted publishing requires, and keeps `id-token: write`. A new publishable
+   package must be published once manually before a trusted publisher can be attached to it.
 2. **Allow Actions to open PRs** — Settings → Actions → General → "Allow GitHub Actions to create and
    approve pull requests" (required for the "Version Packages" PR).
 
@@ -89,9 +93,14 @@ Nothing is published until the "Version Packages" PR is merged.
 From a clean `main` with the version already bumped:
 
 ```bash
-npm login                    # account in the @openmedform org
+npm login                    # account in the @openmedform org, with 2FA enabled
 pnpm release                 # builds every publishable package, then `changeset publish`
 ```
+
+npm requires two-factor authentication to publish. Run it in a real terminal so `changeset publish`
+can prompt for the one-time code; non-interactively, publish a single package with
+`npm publish --access public --otp=<code>` from its directory. An account with 2FA disabled cannot
+publish at all (E403).
 
 ## Notes / follow-ups
 
